@@ -55,6 +55,8 @@ Set process-wide limits in `~/.marten/config.json` (read at startup):
 
 Omit either `max…` setting or set it to `0` for no limit. Turns yield their agent slot while paused or backing off after a model error. The UI and status APIs show **Waiting for slot** and which limit the agent hit; **Stop** interrupts a turn even while it is queued.
 
+On a running server with live resize support, a local operator can review the current pair with `GET /api/config/resource-limits` and replace it with `POST /api/config/resource-limits`. Use the UI token in the `Authorization: Bearer …` header at the loopback HTTP address (not a query token, paired device, or proxy). The POST body must contain both integer limits, each `0`–`1024`; for example, `{"maxRunningAgents":56,"maxConcurrentModelCalls":24}`. Both methods return the effective pair. A successful update patches just these two keys in `config.json` before applying them; other on-disk settings are preserved and are not loaded by resize. Finish any hand edits to `config.json` before making API writes to it. Increasing capacity admits queued work in order; decreasing it leaves active work alone and admits more only once usage falls below the new limit. Writes are refused during a restart drain; review the current pair before retrying a write.
+
 Named slots are opt-in and shared by all agents. In a PowerShell command, run `$Marten.WithSlot('build', { dotnet build })`; `$Marten.Slots` lists the configured names. A slot must have positive capacity. The wait counts toward the command timeout. Wrap only foreground work, and don't nest slots or wait for another agent while holding one.
 
 ## Provider network recovery

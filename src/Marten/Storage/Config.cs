@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
 namespace Marten.Storage;
 
 /// <summary>Sera's settings. Agents don't reason about these; they live in ~/.marten/config.json.</summary>
@@ -72,6 +75,21 @@ public sealed record Config {
 		var config = JsonIO.Load(home.ConfigPath, () => new Config());
 		if(!File.Exists(home.ConfigPath)) JsonIO.Save(home.ConfigPath, config);
 		return config;
+	}
+
+	internal static Config ReadExisting(Home home) => JsonIO.Deserialize<Config>(File.ReadAllText(home.ConfigPath))
+		?? throw new JsonException("Expected an object in config.json.");
+
+	// The runtime serializes these edits with other config operations. Patch the latest file, not
+	// the startup snapshot: unrelated hand edits and keys unknown to this version must survive.
+	internal static void PatchExisting(Home home, params (string Key, JsonNode? Value)[] edits) {
+		var root = JsonNode.Parse(File.ReadAllText(home.ConfigPath), documentOptions: new() { AllowDuplicateProperties = false }) as JsonObject
+			?? throw new JsonException("Expected an object in config.json.");
+		foreach(var (key, value) in edits) {
+			if(value == null) root.Remove(key);
+			else root[key] = value;
+		}
+		AtomicFile.Write(home.ConfigPath, root.ToJsonString(JsonIO.Indented));
 	}
 
 	public void Save(Home home) => JsonIO.Save(home.ConfigPath, this);
