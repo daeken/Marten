@@ -195,6 +195,7 @@ var api = app.MapGroup("/api");
 api.MapPairing(pairing, security);
 api.MapJevSettings(jevSettings);
 api.MapReleaseDrain(restart);
+api.MapResourceLimits(manager);
 var macFiles = new MacFiles(config.MacFilesEnabled, tailnet.HasNativeProof, pairing, restart.Stopping, ingressReady: () => tailnet.IsReady);
 macFiles.Map(api);
 api.MapGet("/status", (HttpContext ctx) => new {
@@ -346,7 +347,7 @@ api.MapGet("/models", async (CancellationToken ct) => {
 	}
 }).AllowPaired();
 api.MapPut("/config", (ConfigUpdate update) => {
-	manager.UpdateConfig(c => c with { Model = Blank(update.Model), Effort = Blank(update.Effort) });
+	manager.SetModelDefaults(Blank(update.Model), Blank(update.Effort));
 	return Results.Ok();
 }).AllowPaired();
 api.MapGet("/agents", () => manager.Agents.Select(AgentSummary)).AllowPaired();
@@ -469,8 +470,7 @@ api.MapGet("/mcp", () => {
 }).AllowPaired();
 // config.json is Sera's to edit by hand; this picks up its MCP section and re-reads changed servers.
 api.MapPost("/mcp/refresh", async () => {
-	var fresh = Config.Load(home);
-	manager.UpdateConfig(c => c with { Mcp = fresh.Mcp });
+	manager.ReloadMcpConfig();
 	await RefreshMcp(true);
 	return Results.Ok();
 }).AllowPaired();

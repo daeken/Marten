@@ -105,7 +105,8 @@ public class McpTests {
 	public async Task ABrokenServerIsReportedNotFatal() {
 		using var dir = new TempDir();
 		var (m, hub) = Manager(dir, new FakeBackend());
-		m.UpdateConfig(c => c with { Mcp = new() { ["broken"] = new McpServerConfig { Command = "/nonexistent/server" } } });
+		(m.Config with { Mcp = new() { ["broken"] = new McpServerConfig { Command = "/nonexistent/server" } } }).Save(m.Home);
+		m.ReloadMcpConfig();
 		await hub.RefreshAsync(false, default);
 		Assert.Contains("Couldn't start", hub.Schemas["broken"].Error);
 		Assert.Empty(m.Tools.DynamicFor(m.CreateChat("t", dir.Path)));

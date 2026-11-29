@@ -29,7 +29,10 @@ public sealed record AgentMessage(DateTimeOffset At, string FromId, string FromN
 
 public sealed partial class AgentManager {
 	public Home Home { get; }
-	public Config Config { get; private set; }
+	readonly object configWriteGate = new();
+	readonly object admissionGate = new();
+	Config config;
+	public Config Config { get { lock(admissionGate) return config; } }
 	public IModelBackend Backend { get; }
 	internal Func<TimeSpan, CancellationToken, Task> ModelRetryDelay { get; init; } = Task.Delay;
 	internal TimeProvider NetworkClock { get; }
@@ -61,8 +64,8 @@ public sealed partial class AgentManager {
 		NetworkClock = networkClock;
 		NetworkPacer = new(networkClock);
 		Home = home;
-		Config = config;
-		Resources = new ResourceSlots(config);
+		this.config = config;
+		Resources = new ResourceSlots(config, admissionGate);
 		Backend = backend;
 		Loops = new LoopBreaker(() => Config);
 		Guard = new Guard(this);
@@ -117,11 +120,39 @@ public sealed partial class AgentManager {
 
 	public void Publish(object ev) => Events?.Invoke(ev);
 
-	public void UpdateConfig(Func<Config, Config> change) {
-		Config = change(Config);
-		Config.Save(Home);
-		if(Config.Model != null) resolvedDefaultModel = null;
+	internal Config SetResourceLimits(int agents, int models) {
+		ArgumentOutOfRangeException.ThrowIfNegative(agents);
+		ArgumentOutOfRangeException.ThrowIfNegative(models);
+		return UpdateConfig(before => {
+			Storage.Config.PatchExisting(Home, ("maxRunningAgents", agents), ("maxConcurrentModelCalls", models));
+			return before with { MaxRunningAgents = agents, MaxConcurrentModelCalls = models };
+		});
+	}
+
+	internal void SetModelDefaults(string? model, string? effort) => UpdateConfig(before => {
+		Storage.Config.PatchExisting(Home, ("model", model), ("effort", effort));
+		return before with { Model = model, Effort = effort };
+	});
+
+	internal void ReloadMcpConfig() => UpdateConfig(before => before with { Mcp = Storage.Config.ReadExisting(Home).Mcp });
+
+	// Read/patch disk under the writer lock, then publish only the intended runtime fields.
+	Config UpdateConfig(Func<Config, Config> prepare) {
+		Config updated;
+		lock(configWriteGate) {
+			var before = Config;
+			// Do not block lease traffic on disk I/O, and do not publish anything on a failed save.
+			updated = prepare(before);
+			lock(admissionGate) {
+				config = updated;
+				if(updated.Model != null) resolvedDefaultModel = null;
+				// A limit snapshot and both pools become visible together to readers and admissions.
+				if(before.MaxRunningAgents != updated.MaxRunningAgents) Resources.Agents.Resize(updated.MaxRunningAgents);
+				if(before.MaxConcurrentModelCalls != updated.MaxConcurrentModelCalls) Resources.Models.Resize(updated.MaxConcurrentModelCalls);
+			}
+		}
 		Publish(new { type = "config" });
+		return updated;
 	}
 
 	/// <summary>
