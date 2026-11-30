@@ -658,7 +658,7 @@ public sealed partial class Agent : IPowerShellOwner {
 
 	async Task<(ModelResult Result, List<Entry> View, long? Visibility)> CallModel(TurnSlots slots, CancellationToken ct) {
 		var transientFailures = 0;
-		var quotaWait = TimeSpan.FromSeconds(30);
+		var quotaBackoff = new QuotaBackoff();
 		var recoveringOverflow = false;
 		int? lastOversizedReply = null;
 		var retainedSuffix = false;
@@ -709,10 +709,9 @@ public sealed partial class Agent : IPowerShellOwner {
 			} catch(RateLimitedException e) {
 				slots.ReleaseAgent();
 				// Wait it out; never fail and never switch models.
-				var wait = e.RetryAfter ?? quotaWait;
-				SetStatus(AgentStatus.WaitingForQuota, $"{e.Message} Retrying at {DateTimeOffset.Now + wait:HH:mm}.");
+				var wait = quotaBackoff.Next(e.RetryAfter);
+				SetStatus(AgentStatus.WaitingForQuota, $"{e.Message} Retrying at {DateTimeOffset.Now + wait:HH:mm:ss}.");
 				await manager.ModelRetryDelay(wait, ct);
-				quotaWait = TimeSpan.FromSeconds(Math.Min(quotaWait.TotalSeconds * 2, 15 * 60));
 			} catch(TransientModelException e) when(++transientFailures <= 5) {
 				slots.ReleaseAgent();
 				SetStatus(AgentStatus.Running, $"{e.Message} Retrying.");

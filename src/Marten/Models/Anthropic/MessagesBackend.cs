@@ -78,7 +78,20 @@ public sealed class MessagesBackend(MessagesProvider provider, Home home, Func<s
 		if(!OperatingSystem.IsWindows()) File.SetUnixFileMode(KeyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 	}
 
-	IAnthropicClient Client() {
+	// The SDK drops headers from its rate-limit exception. Observe the response without
+	// consuming it; one handler per call keeps concurrent requests' hints independent.
+	sealed class QuotaHeaders : DelegatingHandler {
+		public TimeSpan? RetryAfter { get; private set; }
+
+		protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) {
+			var response = await base.SendAsync(request, ct);
+			if(response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+				RetryAfter = QuotaBackoff.RetryAfter(response.Headers.RetryAfter, DateTimeOffset.UtcNow);
+			return response;
+		}
+	}
+
+	IAnthropicClient Client(QuotaHeaders quota) {
 		var key = Key() ?? throw new NotConnectedException($"No {provider.Label} API key. Add one under Backends.");
 		// Set every credential explicitly, so an ANTHROPIC_* variable in the environment never reaches another provider.
 		var client = provider.Bearer ? new AnthropicClient { ApiKey = null, AuthToken = key } : new AnthropicClient { ApiKey = key, AuthToken = null };
@@ -87,6 +100,7 @@ public sealed class MessagesBackend(MessagesProvider provider, Home home, Func<s
 		return client.WithOptions(o => o with {
 			BaseUrl = provider.BaseUrl ?? o.BaseUrl, MaxRetries = 0, Timeout = Timeout.InfiniteTimeSpan,
 			HttpClient = modelHttp ?? ModelHttp.DefaultClient,
+			Handlers = [quota],
 		});
 	}
 
@@ -97,12 +111,13 @@ public sealed class MessagesBackend(MessagesProvider provider, Home home, Func<s
 	public async Task<IReadOnlyList<string>> ListModelsAsync(CancellationToken ct) {
 		if(!Connected) return [];
 		if(liveModels == null || DateTimeOffset.UtcNow - liveModelsAt > TimeSpan.FromHours(1)) {
+			var quota = new QuotaHeaders();
 			try {
-				var page = await Client().Models.List(cancellationToken: ct);
+				var page = await Client(quota).Models.List(cancellationToken: ct);
 				var ids = page.Items.Select(m => m.ID).ToList();
 				liveModels = ids.Count > 0 ? ids : null;
 			} catch(Exception e) when(e is not OperationCanceledException) {
-				if(provider.Models.Count == 0) throw Map(e);
+				if(provider.Models.Count == 0) throw Map(e, quota.RetryAfter);
 				liveModels = null;
 			}
 			liveModelsAt = DateTimeOffset.UtcNow;
@@ -113,16 +128,17 @@ public sealed class MessagesBackend(MessagesProvider provider, Home home, Func<s
 	public async Task<ModelResult> CompleteAsync(ModelRequest req, Action<string> onTextDelta, CancellationToken ct) {
 		var parameters = BuildParams(provider, req);
 		var stream = new MessageStream(provider.Name, req.Model);
+		var quota = new QuotaHeaders();
 		try {
-			await foreach(var ev in Client().Messages.CreateStreaming(parameters, ct))
+			await foreach(var ev in Client(quota).Messages.CreateStreaming(parameters, ct))
 				if(stream.Feed(ev) is { } delta) onTextDelta(delta);
 		} catch(Exception e) when(e is not OperationCanceledException and not ContextFullException) {
-			throw Map(e);
+			throw Map(e, quota.RetryAfter);
 		}
 		return stream.Finish();
 	}
 
-	Exception Map(Exception e) {
+	Exception Map(Exception e, TimeSpan? retryAfter) {
 		// The SDK can wrap handler failures, but only the transport has enough phase
 		// information to mark the error as occurring before any response arrived.
 		for(Exception? cause = e; cause != null; cause = cause.InnerException)
@@ -130,7 +146,7 @@ public sealed class MessagesBackend(MessagesProvider provider, Home home, Func<s
 		var message = e.Message ?? "";
 		return e switch {
 			NotConnectedException => e,
-			AnthropicRateLimitException => new RateLimitedException($"{provider.Label} rate limit reached."),
+			AnthropicRateLimitException => new RateLimitedException($"{provider.Label} rate limit reached.", retryAfter),
 			AnthropicUnauthorizedException => new NotConnectedException($"{provider.Label} rejected the API key."),
 			Anthropic5xxException => new TransientModelException($"{provider.Label} returned a server error.", e),
 			AnthropicBadRequestException when message.Contains("prompt is too long", StringComparison.OrdinalIgnoreCase)

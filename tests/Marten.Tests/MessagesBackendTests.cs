@@ -183,6 +183,22 @@ public class MessagesBackendTests {
 		Assert.IsType(expected, e);
 	}
 
+	[Theory]
+	[InlineData("17", 17)]
+	[InlineData("invalid", null)]
+	[InlineData(null, null)]
+	public async Task RateLimitsPreserveValidRetryAfterWithoutRetrying(string? header, int? seconds) {
+		using var dir = new TempDir();
+		using var server = new FakeMessagesServer("""{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}""",
+			429, "application/json", retryAfter: header);
+		var backend = new MessagesBackend(MessagesProvider.Anthropic with { BaseUrl = server.Url, EnvVar = null }, new Home(dir.File("home")));
+		backend.SetKey("k");
+		var error = await Assert.ThrowsAsync<RateLimitedException>(() =>
+			backend.CompleteAsync(new ModelRequest("claude-opus-5-5", null, "x", [E(EntryKind.Message, "hi")], [], "c"), _ => { }, default));
+		Assert.Equal(seconds is int s ? TimeSpan.FromSeconds(s) : (TimeSpan?) null, error.RetryAfter);
+		Assert.Equal(1, server.RequestCount);
+	}
+
 	[Fact]
 	public async Task AContentFilteredOutputIsARefusalNotAFailure() {
 		using var dir = new TempDir();
@@ -245,7 +261,9 @@ public class MessagesBackendTests {
 		public System.Collections.Specialized.NameValueCollection? Headers { get; private set; }
 		public string? Body { get; private set; }
 
-		public FakeMessagesServer(string response, int status = 200, string contentType = "text/event-stream") {
+		public int RequestCount { get; private set; }
+
+		public FakeMessagesServer(string response, int status = 200, string contentType = "text/event-stream", string? retryAfter = null) {
 			var probe = new TcpListener(IPAddress.Loopback, 0);
 			probe.Start();
 			var port = ((IPEndPoint) probe.LocalEndpoint).Port;
@@ -257,10 +275,12 @@ public class MessagesBackendTests {
 				while(listener.IsListening) {
 					HttpListenerContext ctx;
 					try { ctx = await listener.GetContextAsync(); } catch { return; }
+					RequestCount++;
 					Headers = ctx.Request.Headers;
 					using(var reader = new StreamReader(ctx.Request.InputStream)) Body = await reader.ReadToEndAsync();
 					ctx.Response.StatusCode = status;
 					ctx.Response.ContentType = contentType;
+					if(retryAfter != null) ctx.Response.Headers["Retry-After"] = retryAfter;
 					var bytes = Encoding.UTF8.GetBytes(response);
 					await ctx.Response.OutputStream.WriteAsync(bytes);
 					ctx.Response.Close();

@@ -56,7 +56,7 @@ internal sealed class BedrockResponsesBackend(HttpClient http, AmazonBedrockRunt
 			throw status switch {
 				401 or 403 => new NotConnectedException($"AWS denied access to {Provider} in {region}. Check credentials, IAM permissions, and model access."),
 				413 => new ContextFullException(),
-				429 => new RateLimitedException($"{Provider} throttled the request.", response.Headers.RetryAfter?.Delta),
+				429 => new RateLimitedException($"{Provider} throttled the request.", QuotaBackoff.RetryAfter(response.Headers.RetryAfter, DateTimeOffset.UtcNow)),
 				>= 500 => new TransientModelException($"{Provider} returned HTTP {status}."),
 				_ => new InvalidOperationException($"{Provider} rejected the request (HTTP {status}). Check the model ID and regional availability."),
 			};

@@ -61,7 +61,7 @@ public sealed class ResponsesBackend(ChatGptAuth auth, HttpClient http) : IModel
 		if(code == ModelNotFoundCode) return ModelNotFound();
 		if(status == 413 || (code != null && ContextCodes.Contains(code))) return new ContextFullException();
 		if(status == 429 || (code != null && QuotaCodes.Contains(code)))
-			return new RateLimitedException($"ChatGPT usage limit reached ({code ?? "429"}).", response.Headers.RetryAfter?.Delta);
+			return new RateLimitedException($"ChatGPT usage limit reached ({code ?? "429"}).", QuotaBackoff.RetryAfter(response.Headers.RetryAfter, DateTimeOffset.UtcNow));
 		if(IsRefusal(code)) return new ModelRefusedException($"OpenAI blocked the request ({code}).", message, code);
 		if(status is 401 or 403) return new NotConnectedException("ChatGPT rejected Marten's access. Sign in again.");
 		if(status >= 500) return new TransientModelException($"OpenAI returned {status}.");

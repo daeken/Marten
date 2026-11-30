@@ -390,7 +390,7 @@ function AgentRow({ agent: a, selected, onSelect, nested }: { agent: AgentSummar
       <span className="name">{a.name}</span>
       {a.openTasks > 0 && <span className="badge" title="Open tasks">{a.openTasks}</span>}
       {a.pending > 0 && <span className="badge" title="Queued messages">✉ {a.pending}</span>}
-      {(a.abandonedRunspaces.length > 0 || a.nudgesStopped) && <span className="badge warn" title={a.nudgesStopped ? 'Nudges stopped' : 'Abandoned runspaces'}>!</span>}
+      {a.nudgesStopped && <span className="badge warn" title="Nudges stopped">!</span>}
     </button>
   );
 }
@@ -580,11 +580,6 @@ function AgentView({ api, agent, project, agents, models, tick, pendingTick, dra
       )}
       {agent.nudgesStopped && (
         <div className="banner">Nudges stopped: this agent went idle three times with open tasks and nothing changed. Message it to get it going again.</div>
-      )}
-      {agent.abandonedRunspaces.length > 0 && (
-        <div className="banner">
-          {agent.abandonedRunspaces.length} PowerShell runspace{agent.abandonedRunspaces.length > 1 ? 's' : ''} abandoned after a timeout. Last: <code>{agent.abandonedRunspaces.at(-1)!.command.slice(0, 120)}</code>. Restart Marten to reclaim them.
-        </div>
       )}
       {showNotebook && <NotebookView api={api} agent={agent} tick={tick} />}
       {!showNotebook && (canGoOlder || archive || loadingPage || pageError) && (
