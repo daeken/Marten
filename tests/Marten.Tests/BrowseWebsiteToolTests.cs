@@ -208,6 +208,18 @@ public sealed class BrowseWebsiteToolTests {
 	}
 
 	[Fact]
+	public async Task ReaderPolicyDenialFailsClosedWithoutExposingDetails() {
+		var modelCalls = 0;
+		var tool = new BrowseWebsiteTool((_, _) => throw new WebPageReadException("Sensitive reader diagnostics"),
+			(_, _, _) => { modelCalls++; return Task.FromResult(Reply("""{"markdown":"unexpected"}""")); });
+		var result = await tool.InvokeAsync(new Context(), Args(), default);
+		Assert.True(result.IsError);
+		Assert.Contains("public-network policy", result.Text);
+		Assert.DoesNotContain("Sensitive reader diagnostics", result.Text);
+		Assert.Equal(0, modelCalls);
+	}
+
+	[Fact]
 	public async Task ProviderUnavailableSkipsFetchAndPowerShellIsNotExposed() {
 		var tool = new BrowseWebsiteTool((_, _) => throw new InvalidOperationException("Unexpected fetch"),
 			(_, _, _) => throw new InvalidOperationException("Unexpected model call"), providerAvailable: () => false);

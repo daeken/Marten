@@ -100,7 +100,7 @@ internal sealed class BrowseWebsiteTool(
 		} catch(OperationCanceledException) {
 			// Preserve cancellation from the runtime's model/turn admission, even if it owns a different token.
 			throw;
-		} catch(Exception e) when(reading && e is HttpRequestException or IOException or TimeoutException) {
+		} catch(Exception e) when(reading && e is WebPageReadException or HttpRequestException or IOException or TimeoutException) {
 			return ToolOutput.Error("Website reader could not fetch the requested page under its public-network policy.");
 		} catch(Exception e) when(!reading && e is RateLimitedException or NotConnectedException or ModelRefusedException or
 			ProviderUnreachableException or TransientModelException or ContextFullException or HttpRequestException or InvalidOperationException) {
