@@ -100,6 +100,8 @@ var scriptTools = new ScriptToolSource(getManager);
 var mcp = new Marten.Mcp.McpHub(getManager);
 using var artifacts = new Artifacts(home, Console.Error.WriteLine, ownedHome: artifactLease, useOwnedHomeOnly: true);
 var jevSettings = new JevSettings(home);
+var websiteReader = new WebPageReader();
+var websiteModel = backend.Resolve(BrowseWebsiteTool.ModelName).Backend;
 var tools = new ToolRegistry()
 	.Add(new ReadFileTool())
 	.Add(new EditFileTool(new MemoryGuard(getManager)))
@@ -113,6 +115,8 @@ var tools = new ToolRegistry()
 	.Add(new CreateProjectTool(getManager))
 	.Add(new AskSeraTool(getManager))
 	.Add(new JevTool(jevSettings, new JevClient(), ledger, artifacts, restart.CancelTools))
+	.Add(new BrowseWebsiteTool(websiteReader.Fetch, Agent.CompleteWebsiteRead, restart.CancelTools,
+		() => websiteModel.Provider == "deepseek" && websiteModel.Connected))
 	.Add(new ElideResultsTool())
 	.Add(new ToolSearchTool())
 	.Add(new CallToolTool())

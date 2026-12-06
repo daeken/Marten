@@ -4,7 +4,7 @@ using Marten.Storage;
 
 namespace Marten.Agents;
 
-public enum ModelCallKind { Reply, Compaction }
+public enum ModelCallKind { Reply, Compaction, WebsiteRead }
 public enum ModelCallOutcome { Succeeded, Failed, Cancelled }
 
 /// <summary>The latest completion attempt in this process. EndedAt is null only while it is in flight.</summary>

@@ -1,4 +1,5 @@
 using Marten.Models;
+using Marten.Tools;
 
 namespace Marten.Agents;
 
@@ -35,6 +36,15 @@ public sealed partial class Agent {
 		manager.Publish(new { type = "status", agentId = Info.Id, status, detail, retryAt });
 	}
 
+	internal static async Task<ModelResult> CompleteWebsiteRead(IToolContext ctx, ModelRequest request, CancellationToken ct) {
+		if(ctx is not Agent agent || agent.toolTurn.Value is not { } turn)
+			throw new ToolException("Website browsing requires an active agent turn.");
+		// Use the caller's existing turn lease and the common model pool/router; do not stream
+		// delegated decisions to the caller's transcript or retry/fall back to another provider.
+		using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, agent.manager.Restart.Stopping);
+		return await turn.CompleteToolOnce(request, ModelCallKind.WebsiteRead, "Reading website", stopping.Token);
+	}
+
 	/// <summary>One turn can hold an agent slot and briefly a model slot, always in that order.
 	/// Neither slot is held across a pause or a model retry delay.</summary>
 	sealed class TurnSlots(Agent agent, CancellationToken turnToken = default) : IDisposable {
@@ -67,6 +77,9 @@ public sealed partial class Agent {
 
 		public Task<ModelResult> Complete(ModelRequest request, ModelCallKind kind, Action<string> onDelta, string? detail, CancellationToken ct) =>
 			agent.RecoverNetwork(this, (recovery, token) => CompleteOnce(request, kind, onDelta, detail, recovery, token), ct);
+
+		public Task<ModelResult> CompleteToolOnce(ModelRequest request, ModelCallKind kind, string detail, CancellationToken ct) =>
+			CompleteOnce(request, kind, _ => { }, detail, null, ct);
 
 		async Task<ModelResult> CompleteOnce(ModelRequest request, ModelCallKind kind, Action<string> onDelta, string? detail, NetworkRetry? recovery, CancellationToken ct) {
 			while(true) {

@@ -80,8 +80,8 @@ public sealed partial class Agent : IPowerShellOwner {
 	public string WorkingDirectory => Info.WorkingDirectory;
 	public ToolRegistry Tools => manager.Tools;
 	public object MartenObject => api ??= new MartenApi(this, manager);
-	readonly AsyncLocal<CancellationToken> toolTurn = new();
-	public object MartenObjectForRun(CancellationToken ct) => new MartenApi(this, manager, ct, toolTurn.Value);
+	readonly AsyncLocal<TurnSlots?> toolTurn = new();
+	public object MartenObjectForRun(CancellationToken ct) => new MartenApi(this, manager, ct, toolTurn.Value?.TurnToken ?? default);
 
 	internal void CheckNestedTool(CancellationToken turnToken, CancellationToken runToken) {
 		lock(gate) {
@@ -583,7 +583,7 @@ public sealed partial class Agent : IPowerShellOwner {
 		await Admit();
 		manager.Publish(new { type = "tool_start", agentId = Info.Id, callId = call.CallId, name = call.Name });
 		TakeViewedImages();
-		toolTurn.Value = slots.TurnToken;
+		toolTurn.Value = slots;
 		try {
 			output = await manager.Tools.InvokeAsync(this, call.Name ?? "", call.Arguments, ct, Admit, deferJev: true);
 		} catch(OperationCanceledException) when(ct.IsCancellationRequested || slots.TurnToken.IsCancellationRequested || manager.Restart.IsStopping) {
@@ -591,7 +591,7 @@ public sealed partial class Agent : IPowerShellOwner {
 		} catch(Exception e) {
 			output = ToolOutput.Error($"Tool crashed: {e.GetType().Name}: {e.Message}");
 		} finally {
-			toolTurn.Value = default;
+			toolTurn.Value = null;
 		}
 		var jev = output.Jev;
 		EvidenceResult? evidence = null;
