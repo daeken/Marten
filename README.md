@@ -69,6 +69,12 @@ For failure triage, read `agents/<id>/model-attempt-failure.json` in the Marten 
 
 Sometimes a provider blocks the request itself instead of failing it: OpenAI reports a content filter or policy code, or the model answers with a refusal, and Anthropic reports a refusal stop reason or its content-filtering error. Retrying the same model cannot help, so Marten moves the agent to `refusalFallbackModel` from `config.json` (default `deepseek-flash`) and leaves a note in its transcript: what refused it, why, which model it is on now, and that it can stay there, hand the work to a fresh agent with a fuller brief, or surface the refusal if it thinks the block was right. The switch sticks until something changes it, including the agent itself with `set_model`. One fallback per turn; a refusal on the fallback itself ends the turn as a normal error. Set `"refusalFallbackModel": null` to keep the old behaviour, where a refusal is just a failed turn.
 
+## Read a website without opening a browser
+
+Use `browse_website` with a public URL and a short task, for example `{"url":"https://www.iana.org/domains/reserved","instructions":"Find which domains are reserved for examples and explain why."}`. Marten fetches readable public pages directly, lets **DeepSeek Flash (`xhigh`)** select relevant same-origin links, and returns Markdown with the pages it actually read. Nothing opens a window or touches your keyboard. The caller's model and effort do not change. A configured DeepSeek backend is required, and its ordinary budget and model slots apply.
+
+This is for public research, not a browser session: no JavaScript rendering, login, cookies, forms, purchases, or account changes. Link following is bounded, and internal addresses are blocked. Only the explicit task and fetched page excerpts are sent to DeepSeek, not your chat history or local files. Don't put credentials, private data, or signed links in the inputs.
+
 ## Pending chat messages
 
 Operator messages that are still waiting appear above the composer. With an empty draft, select a **Queued** row to remove it from the queue and edit it before sending it again. **Steering** rows are read-only. Once the agent takes a message, it appears in the transcript instead; if it beat you to the queued message, recall won’t restore it as a draft. Pending messages are not saved across server restarts.

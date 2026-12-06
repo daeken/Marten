@@ -553,7 +553,7 @@ function AgentView({ api, agent, project, agents, models, tick, pendingTick, dra
             </div>
             <div className={`state ${agent.status}`}>{statusLabel[agent.status]}{agent.statusDetail ? ` · ${agent.statusDetail}` : ''}{agent.retryAt && ` · Next retry at ${new Date(agent.retryAt).toLocaleTimeString()}`}</div>
             {agent.modelCall && <div className="small muted">
-              {agent.modelCall.kind === 'compaction' ? 'Context compaction' : 'Model reply'} · {agent.modelCall.model} · started {new Date(agent.modelCall.startedAt).toLocaleTimeString()}
+              {agent.modelCall.kind === 'compaction' ? 'Context compaction' : agent.modelCall.kind === 'website_read' ? 'Website read' : 'Model reply'} · {agent.modelCall.model} · started {new Date(agent.modelCall.startedAt).toLocaleTimeString()}
               {agent.modelCall.endedAt ? ` · ${agent.modelCall.outcome} at ${new Date(agent.modelCall.endedAt).toLocaleTimeString()}` : ' · in flight'}
             </div>}
           </div>
@@ -605,7 +605,7 @@ function AgentView({ api, agent, project, agents, models, tick, pendingTick, dra
         {answeredCards.slice(nextCard).map(card)}
         {!archive && streaming && <div className="assistant streaming"><Md text={streaming} /></div>}
         {!archive && agent.modelCall && !agent.modelCall.endedAt && !streaming && !runningCall &&
-          <Thinking label={agent.modelCall.kind === 'compaction' ? 'Compacting context' : 'Thinking'} />}
+          <Thinking label={agent.modelCall.kind === 'compaction' ? 'Compacting context' : agent.modelCall.kind === 'website_read' ? 'Reading website' : 'Thinking'} />}
         {!archive && agent.status === 'waiting_for_quota' && <Thinking label="Waiting for quota" />}
         {!archive && agent.status === 'waiting_for_network' && <Thinking label="Waiting for network" />}
         {!archive && agent.status === 'waiting_for_slot' && <Thinking label="Waiting for slot" />}

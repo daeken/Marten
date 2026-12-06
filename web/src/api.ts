@@ -4,7 +4,7 @@ export type Status = 'idle' | 'running' | 'waiting_for_quota' | 'waiting_for_net
 export interface ModelCallStatus {
   id: number;
   model: string;
-  kind: 'reply' | 'compaction';
+  kind: 'reply' | 'compaction' | 'website_read';
   startedAt: string;
   endedAt?: string | null;
   outcome?: 'succeeded' | 'failed' | 'cancelled' | null;
