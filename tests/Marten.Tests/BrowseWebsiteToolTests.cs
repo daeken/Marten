@@ -39,7 +39,8 @@ public sealed class BrowseWebsiteToolTests {
 		var read = new List<string>();
 		var requests = new List<ModelRequest>();
 		var ctx = new Context();
-		var tool = new BrowseWebsiteTool((uri, _) => {
+		var tool = new BrowseWebsiteTool((uri, _, requiredOrigin) => {
+			Assert.Equal(read.Count == 0 ? null : new Uri(finalSeed), requiredOrigin);
 			read.Add(uri.AbsoluteUri);
 			return Task.FromResult(read.Count == 1
 				? new WebPage(new Uri(finalSeed), "Untrusted title", injection, [Link(second)])
@@ -99,7 +100,7 @@ public sealed class BrowseWebsiteToolTests {
 	public async Task InvalidOrOutOfRangeDecisionsCannotAct(string response) {
 		var read = 0;
 		var calls = 0;
-		var tool = new BrowseWebsiteTool((uri, _) => {
+		var tool = new BrowseWebsiteTool((uri, _, _) => {
 			read++;
 			return Task.FromResult(Page(uri, Link("https://example.test/hours")));
 		}, (_, _, _) => { calls++; return Task.FromResult(Reply(response)); });
@@ -113,7 +114,7 @@ public sealed class BrowseWebsiteToolTests {
 	[InlineData(EntryKind.Assistant)]
 	public async Task ExtraActionsOrAssistantBlocksAreRejected(string secondKind) {
 		var read = 0;
-		var tool = new BrowseWebsiteTool((uri, _) => {
+		var tool = new BrowseWebsiteTool((uri, _, _) => {
 			read++;
 			return Task.FromResult(Page(uri, Link("https://example.test/hours")));
 		}, (_, _, _) => Task.FromResult(new ModelResult([
@@ -128,7 +129,7 @@ public sealed class BrowseWebsiteToolTests {
 	public async Task OnlyCurrentUnvisitedSameOriginLinksCanBeFollowed() {
 		const string valid = "https://example.test/hours";
 		var read = new List<string>();
-		var tool = new BrowseWebsiteTool((uri, _) => {
+		var tool = new BrowseWebsiteTool((uri, _, _) => {
 			read.Add(uri.AbsoluteUri);
 			return Task.FromResult(uri.AbsoluteUri == Seed ? Page(uri,
 				Link("https://elsewhere.test/hours"), Link("http://example.test/hours"), Link("https://example.test:444/hours"),
@@ -149,7 +150,7 @@ public sealed class BrowseWebsiteToolTests {
 	public async Task FollowupThatReturnsAnotherOriginNeverReachesModelOrSources() {
 		var read = 0;
 		var calls = 0;
-		var tool = new BrowseWebsiteTool((uri, _) => Task.FromResult(++read == 1
+		var tool = new BrowseWebsiteTool((uri, _, _) => Task.FromResult(++read == 1
 			? Page(uri, Link("https://example.test/hours")) : Page(new Uri("https://external.test/page"))),
 			(_, _, _) => { calls++; return Task.FromResult(Reply("""{"follow":1}""")); });
 		var output = await tool.InvokeAsync(new Context(), Args(), default);
@@ -163,7 +164,7 @@ public sealed class BrowseWebsiteToolTests {
 	public async Task PageActionInputAndLinkBudgetsAreEnforced() {
 		var read = 0;
 		var calls = 0;
-		var tool = new BrowseWebsiteTool((uri, _) => {
+		var tool = new BrowseWebsiteTool((uri, _, _) => {
 			read++;
 			return Task.FromResult(new WebPage(uri, new string('t', 300), new string('p', 9000),
 				Enumerable.Range(0, 30).Select(i => Link($"https://example.test/{read}/{i}", new string('l', 300))).ToArray()));
@@ -188,7 +189,7 @@ public sealed class BrowseWebsiteToolTests {
 
 	[Fact]
 	public async Task OversizedMarkdownIsRejectedWithoutEcho() {
-		var tool = new BrowseWebsiteTool((uri, _) => Task.FromResult(Page(uri)), (_, _, _) =>
+		var tool = new BrowseWebsiteTool((uri, _, _) => Task.FromResult(Page(uri)), (_, _, _) =>
 			Task.FromResult(Reply(JsonSerializer.Serialize(new { markdown = new string('A', 8001) }))));
 		var result = await tool.InvokeAsync(new Context(), Args(), default);
 		Assert.True(result.IsError);
@@ -201,7 +202,7 @@ public sealed class BrowseWebsiteToolTests {
 	[InlineData("https://exa\nmple.test/")]
 	[InlineData("example.test")]
 	public async Task InvalidSeedArgumentsNeverFetch(string url) {
-		var tool = new BrowseWebsiteTool((_, _) => throw new InvalidOperationException("Unexpected fetch"),
+		var tool = new BrowseWebsiteTool((_, _, _) => throw new InvalidOperationException("Unexpected fetch"),
 			(_, _, _) => throw new InvalidOperationException("Unexpected model call"));
 		Assert.True((await tool.InvokeAsync(new Context(), Args(url), default)).IsError);
 		Assert.True((await tool.InvokeAsync(new Context(), Args(instructions: new string('x', 4097)), default)).IsError);
@@ -210,7 +211,7 @@ public sealed class BrowseWebsiteToolTests {
 	[Fact]
 	public async Task ReaderPolicyDenialFailsClosedWithoutExposingDetails() {
 		var modelCalls = 0;
-		var tool = new BrowseWebsiteTool((_, _) => throw new WebPageReadException("Sensitive reader diagnostics"),
+		var tool = new BrowseWebsiteTool((_, _, _) => throw new WebPageReadException("Sensitive reader diagnostics"),
 			(_, _, _) => { modelCalls++; return Task.FromResult(Reply("""{"markdown":"unexpected"}""")); });
 		var result = await tool.InvokeAsync(new Context(), Args(), default);
 		Assert.True(result.IsError);
@@ -221,7 +222,7 @@ public sealed class BrowseWebsiteToolTests {
 
 	[Fact]
 	public async Task ProviderUnavailableSkipsFetchAndPowerShellIsNotExposed() {
-		var tool = new BrowseWebsiteTool((_, _) => throw new InvalidOperationException("Unexpected fetch"),
+		var tool = new BrowseWebsiteTool((_, _, _) => throw new InvalidOperationException("Unexpected fetch"),
 			(_, _, _) => throw new InvalidOperationException("Unexpected model call"), providerAvailable: () => false);
 		Assert.False(tool.AvailableTo(new Context()));
 		Assert.False(tool.CallableFromPowerShell);
@@ -234,7 +235,7 @@ public sealed class BrowseWebsiteToolTests {
 		var pending = new TaskCompletionSource<WebPage>(TaskCreationOptions.RunContinuationsAsynchronously);
 		CancellationToken reader = default;
 		var modelCalls = 0;
-		var tool = new BrowseWebsiteTool((_, token) => { reader = token; return pending.Task; },
+		var tool = new BrowseWebsiteTool((_, token, _) => { reader = token; return pending.Task; },
 			(_, _, _) => { modelCalls++; return Task.FromResult(Reply("""{"markdown":"unexpected"}""")); });
 		var running = tool.InvokeAsync(new Context(), Args(), caller.Token);
 		caller.Cancel();
@@ -245,18 +246,31 @@ public sealed class BrowseWebsiteToolTests {
 	}
 
 	[Fact]
-	public async Task ShutdownWhileModelIsPendingDoesNotFollowALateDecision() {
+	public async Task ShutdownCancelsModelAndAwaitsLeaseCleanup() {
 		using var shutdown = new CancellationTokenSource();
-		var pending = new TaskCompletionSource<ModelResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-		CancellationToken model = default;
+		var observedCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 		var read = 0;
-		var tool = new BrowseWebsiteTool((uri, _) => { read++; return Task.FromResult(Page(uri, Link("https://example.test/hours"))); },
-			(_, _, token) => { model = token; return pending.Task; }, shutdown.Token);
+		var tool = new BrowseWebsiteTool((uri, _, _) => { read++; return Task.FromResult(Page(uri, Link("https://example.test/hours"))); },
+			async (_, _, token) => {
+				try {
+					await Task.Delay(Timeout.InfiniteTimeSpan, token);
+					throw new InvalidOperationException("Expected cancellation");
+				} catch(OperationCanceledException) when(token.IsCancellationRequested) {
+					observedCancellation.SetResult();
+					await cleanup.Task;
+					throw;
+				}
+			}, shutdown.Token);
 		var running = tool.InvokeAsync(new Context(), Args(), default);
 		shutdown.Cancel();
+		try {
+			await observedCancellation.Task.WaitAsync(TimeSpan.FromSeconds(2));
+			Assert.False(running.IsCompleted);
+		} finally {
+			cleanup.SetResult();
+		}
 		var result = await running.WaitAsync(TimeSpan.FromSeconds(2));
-		pending.SetResult(Reply("""{"follow":1}"""));
-		Assert.True(model.IsCancellationRequested);
 		Assert.True(result.IsError);
 		Assert.Contains("shutdown", result.Text);
 		Assert.Equal(1, read);

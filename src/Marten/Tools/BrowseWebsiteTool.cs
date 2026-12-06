@@ -5,9 +5,13 @@ using Marten.Storage;
 
 namespace Marten.Tools;
 
-/// <summary>Read-only navigation. The injected reader must enforce its public-network policy on every request and redirect.</summary>
+/// <summary>Read-only navigation. The reader enforces its public-network policy and any supplied origin on every hop.</summary>
+/// <param name="fetch">Read a public URL; when non-null, the third parameter constrains every hop to that origin.</param>
+/// <param name="complete">Must honor the supplied cancellation token and release any owned model lease before completing.</param>
+/// <param name="stopping">Host shutdown token.</param>
+/// <param name="providerAvailable">Optional live connection check.</param>
 internal sealed class BrowseWebsiteTool(
-	Func<Uri, CancellationToken, Task<WebPage>> fetch,
+	Func<Uri, CancellationToken, Uri?, Task<WebPage>> fetch,
 	Func<IToolContext, ModelRequest, CancellationToken, Task<ModelResult>> complete,
 	CancellationToken stopping = default,
 	Func<bool>? providerAvailable = null) : ITool {
@@ -59,7 +63,7 @@ internal sealed class BrowseWebsiteTool(
 				reading = true;
 				token.ThrowIfCancellationRequested();
 				seen.Add(next);
-				var page = await fetch(next, token).WaitAsync(token);
+				var page = await fetch(next, token, origin).WaitAsync(token);
 				token.ThrowIfCancellationRequested();
 				if(!IsWebUrl(page.Url)) return ToolOutput.Error("Website reader returned an invalid page URL.");
 				var effective = WithoutFragment(page.Url);
@@ -80,7 +84,8 @@ internal sealed class BrowseWebsiteTool(
 					[new Entry { Kind = EntryKind.Message, Text = data }], [], Name) { EffortSource = Name };
 				reading = false;
 				token.ThrowIfCancellationRequested();
-				var result = await complete(ctx, request, token).WaitAsync(token);
+				// Await the delegate's unwind as well as its model call, so the outer turn cannot race its lease cleanup.
+				var result = await complete(ctx, request, token);
 				token.ThrowIfCancellationRequested();
 				if(Parse(result) is not { } decision) return ToolOutput.Error("Invalid website helper decision; no action was taken.");
 				if(decision.Markdown is { } markdown) return Render(pages, markdown);
