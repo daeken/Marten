@@ -114,8 +114,9 @@ public class WebPageReaderTests
     {
         using var fake = new Fake((_, _) => Task.FromResult(Redirect(target)));
         var error = await Assert.ThrowsAsync<WebPageReadException>(() => new WebPageReader(fake).Fetch(Start, default));
-        Assert.DoesNotContain("private", error.ToString());
-        Assert.DoesNotContain(target, error.ToString());
+        Assert.DoesNotContain("private", error.Message);
+        Assert.DoesNotContain(target, error.Message);
+        Assert.Null(error.InnerException);
         Assert.Equal(1, fake.RequestCount);
     }
 
