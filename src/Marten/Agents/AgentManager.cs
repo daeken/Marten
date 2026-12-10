@@ -49,6 +49,8 @@ public sealed partial class AgentManager {
 	public Outside Outside { get; }
 	internal ResourceSlots Resources { get; }
 	internal Artifacts? ArtifactStore { get; init; }
+	/// <summary>The project boards; set by Program next to the other runtime singletons.</summary>
+	public Marten.Board.BoardStore? Boards { get; init; }
 	readonly ConcurrentDictionary<string, Agent> agents = new();
 	readonly ConcurrentDictionary<string, Project> projects = new();
 	readonly SemaphoreSlim modelGate = new(1, 1);
