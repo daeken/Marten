@@ -102,7 +102,7 @@ a stale expected version `409`, an unknown column or card reference `422`.
 | GET | `` | `?includeArchived=true&column=&label=` | `{version, columns, cards}` (summaries) |
 | GET | `/cards/{cardId}` | | full card + `history` (last 50 entries for that card) |
 | POST | `/cards` | `{title, columnId?, description?, spec?, acceptance?, priority?, labels?, links?, parentId?}` | `201` full card |
-| PATCH | `/cards/{cardId}` | any mutable card field + optional `expectedVersion`/`expectedUpdatedAt` | full card |
+| PATCH | `/cards/{cardId}` | any mutable card field + optional `expectedVersion`/`expectedUpdatedAt`; `columnId` moves the card in the same mutation | full card |
 | POST | `/cards/{cardId}/move` | `{columnId, position?, before?, after?}` | full card |
 | POST | `/cards/{cardId}/archive` | `{archived: true}` | full card |
 | POST | `/cards/{cardId}/evidence` | `{kind, target, summary?}` | full card |
@@ -110,10 +110,12 @@ a stale expected version `409`, an unknown column or card reference `422`.
 | POST | `/cards/{cardId}/decisions` | `{question, context?, options, recommendation?, blocking?}` | full card |
 | POST | `/cards/{cardId}/decisions/{decisionId}/answer` | `{choice?, text?}` — `choice` is the 0-based option index | full card |
 | GET | `/history` | `?card=&limit=&before=` | `{entries, hasOlder}` |
-| POST | `/columns` | `{title, role?, position?}` | full board |
-| PATCH | `/columns/{columnId}` | `{title?, role?, position?}` | full board |
-| POST | `/columns/{columnId}/move` | `{position}` | full board |
-| DELETE | `/columns/{columnId}` | `{targetColumnId?}` | full board |
+| POST | `/columns` | `{title, role?, position?}`; `?includeArchived=` | full board |
+| PATCH | `/columns/{columnId}` | `{title?, role?, position?, expectedVersion?}`; `?includeArchived=` | full board |
+| POST | `/columns/{columnId}/move` | `{position, expectedVersion?}`; `?includeArchived=` | full board |
+| DELETE | `/columns/{columnId}` | `{targetColumnId?, expectedVersion?}`; `?includeArchived=` | full board |
+
+Acceptance criteria are `{id, text, state}`: `state` is stored trimmed, and `met` is recognised regardless of case, so `" Met "` becomes `met`. A criterion keeps its id while its trimmed, case-insensitive text is unchanged, and only a criterion named explicitly as met or pending changes state.
 
 A card summary is the card without `description`, `spec`, `evidence`, `decisions`, `work` and
 `links`: `{id, columnId, position, title, priority, labels, acceptance: {total, met}, archived,

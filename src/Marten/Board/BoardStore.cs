@@ -547,7 +547,8 @@ public sealed class BoardStore(Func<AgentManager> manager) {
 			var id = string.IsNullOrWhiteSpace(item.Id) || result.Any(r => r.Id == item.Id) ? null : item.Id;
 			result.Add(item with {
 				Id = id ?? NextId(result.Select(r => r.Id), "ac-"), Text = text,
-				State = string.IsNullOrWhiteSpace(item.State) ? BoardStates.Pending : item.State,
+				State = string.IsNullOrWhiteSpace(item.State) ? BoardStates.Pending
+					: item.State.Trim().Equals(BoardStates.Met, StringComparison.OrdinalIgnoreCase) ? BoardStates.Met : item.State.Trim(),
 			});
 		}
 		return result;

@@ -437,4 +437,22 @@ public class BoardStoreTests {
 			new ColumnPatch { Title = Optional<string>.Of("x") }, "Sera", 1));
 		Assert.Equal(4, conflict.Version);
 	}
+
+	[Fact]
+	public void AcceptanceStateIsNormalisedSoACaseSkewedMetStaysMet() {
+		using var f = new Fixture();
+		var card = f.Store.CreateCard(f.ProjectId, new CardCreate {
+			Title = "Boot it",
+			Acceptance = [new AcceptanceItem { Text = "mounts", State = " Met " }, new AcceptanceItem { Text = "fsck" }],
+		}, "Sera");
+
+		Assert.Equal(BoardStates.Met, card.Acceptance[0].State);
+		Assert.Equal(BoardStates.Pending, card.Acceptance[1].State);
+		var met = card.Acceptance[0];
+		var patched = f.Store.PatchCard(f.ProjectId, card.Id, new CardPatch {
+			Acceptance = Optional<List<AcceptanceItem>>.Of([met, card.Acceptance[1] with { State = "MET" }]),
+		}, null, null, "Sera");
+		Assert.All(patched.Acceptance, item => Assert.Equal(BoardStates.Met, item.State));
+		Assert.Equal([met.Id, card.Acceptance[1].Id], patched.Acceptance.Select(item => item.Id));
+	}
 }
