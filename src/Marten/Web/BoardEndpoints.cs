@@ -73,11 +73,31 @@ internal static class BoardEndpoints {
 			return Results.Ok(card);
 		})).AllowPaired();
 
-		routes.MapPost("/cards/{cardId}/work", (string projectId, string cardId, WorkAdd add) => Run(() => {
+		// One route for both shapes: phase 2b's kind and target (with detach), and the phase 1 agent, task and note.
+		// A no-op attach or detach changes nothing, so it publishes no event.
+		routes.MapPost("/cards/{cardId}/work", (string projectId, string cardId, WorkPost post) => Run(() => {
 			var store = Store(manager);
-			var card = store.AddWork(projectId, cardId, add, Actor);
-			Publish(manager, store, projectId);
-			return Results.Ok(card);
+			var before = store.Version(projectId);
+			var work = new WorkAttach { Kind = post.Kind ?? "", Target = post.Target ?? "", Title = post.Title };
+			if(post.Detach == true) {
+				if(string.IsNullOrWhiteSpace(work.Kind) || string.IsNullOrWhiteSpace(work.Target))
+					throw new BoardRequestException("Detaching work needs the kind and target of the item to remove.");
+				var (detached, _) = store.DetachWork(projectId, cardId, work, Actor);
+				PublishIfChanged(manager, store, projectId, before);
+				return Results.Ok(detached);
+			}
+			if(!string.IsNullOrWhiteSpace(work.Kind) || !string.IsNullOrWhiteSpace(work.Target)) {
+				// agentId is optional here and names the owner of a task item; the tool always sends the caller.
+				var (attached, _) = store.AttachWork(projectId, cardId, work, post.AgentId ?? "", Actor);
+				PublishIfChanged(manager, store, projectId, before);
+				return Results.Ok(attached);
+			}
+			if(!string.IsNullOrWhiteSpace(post.AgentId)) {
+				var card = store.AddWork(projectId, cardId, new WorkAdd { AgentId = post.AgentId, Task = post.Task, Note = post.Note }, Actor);
+				Publish(manager, store, projectId);
+				return Results.Ok(card);
+			}
+			throw new BoardRequestException("A work item needs a kind and a target; the phase 1 agentId, task and note still attach.");
 		})).AllowPaired();
 
 		routes.MapPost("/cards/{cardId}/decisions", (string projectId, string cardId, DecisionAsk ask) => Run(() => {
