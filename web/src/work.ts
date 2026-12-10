@@ -14,6 +14,8 @@ export interface WorkLike {
   agentId?: string | null;
   task?: string | null;
   note?: string | null;
+  /** The live title of the task this item names, resolved by the board when it serves the card. */
+  taskTitle?: string | null;
   at?: string;
 }
 
@@ -31,7 +33,7 @@ export function workTarget(item: WorkLike): string {
 }
 
 export function workTitle(item: WorkLike): string | undefined {
-  const title = item.kind?.trim() ? item.title : item.note;
+  const title = item.kind?.trim() ? item.title ?? item.taskTitle : item.note;
   return title?.trim() || undefined;
 }
 

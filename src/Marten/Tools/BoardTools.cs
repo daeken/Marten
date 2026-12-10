@@ -252,6 +252,8 @@ sealed class BoardAccess(AgentManager manager) {
 	public CardText Card(string projectId, string cardId) {
 		var board = Translate(() => Store.Read(projectId, true));
 		var card = Translate(() => Store.Card(projectId, cardId)) ?? throw new ToolException($"No card {cardId} on this board.");
+		// Resolve the live title of any task the card names, so a reader sees the work by name; it is never stored.
+		card = Store.WithWorkTitles(card);
 		var history = Translate(() => Store.History(projectId, cardId, BoardScope.DetailHistory, null)).Entries;
 		return Map(card, Title(board.Columns, card.ColumnId), history);
 	}
@@ -375,7 +377,9 @@ sealed class BoardAccess(AgentManager manager) {
 		string line;
 		if(work.Kind is { Length: > 0 } kind) {
 			line = $"{kind} {work.Target}";
-			if(BoardScope.OneLine(work.Title) is { } title) line += $" — {BoardScope.Clip(title, BoardScope.RowTitleChars)}";
+			var title = BoardScope.OneLine(work.Title)
+				?? (work.TaskTitle is { Length: > 0 } live ? BoardScope.OneLine(live) : null);
+			if(title is { } shown) line += $" — {BoardScope.Clip(shown, BoardScope.RowTitleChars)}";
 			// For a work item naming an agent the agent is the target, so only say "by" for anything else.
 			if(work.AgentId is { Length: > 0 } owner && owner != work.Target) line += $" (by {owner})";
 		} else {
