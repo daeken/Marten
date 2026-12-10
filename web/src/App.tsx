@@ -11,6 +11,7 @@ import { Board } from './Board';
 import { CardDetail } from './CardDetail';
 import { DecisionInbox } from './DecisionInbox';
 import { decisionCounts, withoutDecision } from './decisions';
+import { AGENT_STATUS_LABELS } from './work';
 
 /** "board:<projectId>" or "card:<projectId>:<cardId>"; project ids never contain a colon. */
 function boardSelection(id: string | null): { projectId: string; cardId: string | null } | null {
@@ -54,9 +55,8 @@ type ModelCall = AgentSummary['modelCall'];
 const latestCall = (current: ModelCall, incoming: ModelCall): ModelCall =>
   current && (!incoming || current.id > incoming.id || (current.id === incoming.id && current.endedAt)) ? current : incoming;
 
-const statusLabel: Record<AgentSummary['status'], string> = {
-  idle: 'Idle', running: 'Working', waiting_for_quota: 'Waiting for quota', waiting_for_network: 'Waiting for network', waiting_for_slot: 'Waiting for slot', paused: 'Paused', error: 'Error',
-};
+// One vocabulary for agent state, shared with the work rows on a card.
+const statusLabel = AGENT_STATUS_LABELS;
 
 export function App() {
   const [token] = useState(takeToken);

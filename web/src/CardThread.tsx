@@ -7,6 +7,17 @@ export const THREAD_MAX = 200;
 /** The server refuses a message longer than 8 KiB of UTF-8. */
 export const MESSAGE_LIMIT = 8 * 1024;
 
+/**
+ * Card control is a message, not a mutation (docs/kanban.md phase 2d): each control posts exactly this
+ * text through the conversation route and nothing else, so the thread and the card's history record who
+ * asked for what. The orchestrator decides what any of it means for its agents and tasks.
+ */
+export const WORK_CONTROLS = [
+  { key: 'start', text: 'Start work on this card' },
+  { key: 'pause', text: 'Pause the work on this card' },
+  { key: 'resume', text: 'Resume the work on this card' },
+] as const;
+
 const KiB = 1024;
 
 /** Bytes of UTF-8 the server will store, which is what its limit counts. */
@@ -47,6 +58,9 @@ export function CardThread({ api, projectId, cardId, messageSeq }: {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  /** The control message in flight, if any; the controls stay disabled until it lands or fails. */
+  const [control, setControl] = useState<string | null>(null);
+  const [controlError, setControlError] = useState<string | null>(null);
   const request = useRef(0);
   /** Highest seq merged so far: the `after` cursor for catching up. */
   const seq = useRef(0);
@@ -149,6 +163,25 @@ export function CardThread({ api, projectId, cardId, messageSeq }: {
     }
   }, [messages]);
 
+  /**
+   * Post one fixed control message. It travels the same route as a typed message, so what the thread shows
+   * is exactly the record the orchestrator receives; the card itself is not touched.
+   */
+  const sendControl = async (text: string) => {
+    if (control !== null) return;
+    setControl(text);
+    setControlError(null);
+    try {
+      const posted = await api.postCardMessage(projectId, cardId, text);
+      if (posted && typeof posted.seq === 'number' && typeof posted.text === 'string') mergeIn([posted as CardMessage]);
+      void catchUp().catch(() => { /* the message is on the card; the next read or event shows it */ });
+    } catch (e) {
+      setControlError(`Could not send “${text}”: ${(e as Error).message}`);
+    } finally {
+      setControl(null);
+    }
+  };
+
   const text = draft.trim();
   const bytes = messageBytes(text);
   const over = bytes > MESSAGE_LIMIT;
@@ -199,6 +232,16 @@ export function CardThread({ api, projectId, cardId, messageSeq }: {
             </article>
           ))}
         </div>}
+      <div className="card-controls" role="group" aria-label="Ask the orchestrator to start, pause or resume the work">
+        <span className="muted small">Control the work: each button posts a message, and the orchestrator decides what runs.</span>
+        <div className="row">
+          {WORK_CONTROLS.map(({ key, text }) => (
+            <button key={key} type="button" className="small" disabled={control !== null}
+              aria-busy={control === text || undefined} onClick={() => void sendControl(text)}>{text}</button>
+          ))}
+        </div>
+        {controlError && <div className="banner" role="alert">{controlError}</div>}
+      </div>
       <form className="card-thread-composer" onSubmit={e => { e.preventDefault(); void send(); }}>
         <textarea rows={3} value={draft} aria-label="Message about this card"
           placeholder="Ask about this card, or say what to do next. Enter sends; Shift+Enter adds a line."
