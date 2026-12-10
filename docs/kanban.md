@@ -169,6 +169,25 @@ First-class project view beside conversations:
 Phase 1 ships no conversation UI: card conversations, the decision inbox and the cross-project
 overview are phase 2 and build on the same card records.
 
+## Phase 2d: execution state on the card, and control that asks
+
+A card shows the work serving it as it actually is, and any control it offers is an explicit
+instruction to the orchestrator rather than a hidden switch on the runtime.
+
+- Served cards gain a read-only `agentStatus` on every work item that names an agent (kind `agent`, or
+  any item carrying an `agentId`): `{status, detail, task}` where `status` is the agent's live status,
+  `detail` its status line if it has one, and `task` the title of the task it is on now, if any. It is
+  resolved when the card is served, never stored, and an unknown or deleted agent simply has none.
+- Derived means derived: column, position and any stored card field are untouched by an agent's
+  state, and reading a card never writes one. A card in a progress column with no agents is normal.
+- Control is a message, not a mutation. Start, pause and resume post one card message with fixed,
+  visible text ("Start work on this card", "Pause the work on this card", "Resume the work on this
+  card") through the existing conversation route, attributed to whoever pressed it, and the project's
+  orchestrator decides what that means for its agents and tasks. Nothing about execution is stored on
+  the card, so the record of who asked for what stays in the thread and in history.
+- Never duplicate: the orchestrator checks existing agents and tasks for the card before spawning or
+  nudging anything, and reports back on the card what it did or why it did nothing.
+
 ## Phase 2c: the decision inbox
 
 An open decision is a question a person must answer, and it should find that person rather than wait
