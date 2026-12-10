@@ -28,7 +28,7 @@ public class BoardToolTests : IAsyncLifetime {
 		var tools = new ToolRegistry()
 			.Add(new BoardReadTool(get)).Add(new CardCreateTool(get)).Add(new CardUpdateTool(get))
 			.Add(new CardMoveTool(get)).Add(new CardArchiveTool(get)).Add(new CardEvidenceTool(get))
-			.Add(new CardDecideTool(get)).Add(new CardReplyTool(get));
+			.Add(new CardDecideTool(get)).Add(new CardReplyTool(get)).Add(new CardWorkTool(get));
 		m = new AgentManager(new Home(dir.File("home")), new Config(), new RoutedBackend(), tools) { Boards = new BoardStore(get) };
 		m.Events += ev => { lock(events) events.Add(JsonIO.Serialize(ev)); };
 		return m;
@@ -51,7 +51,7 @@ public class BoardToolTests : IAsyncLifetime {
 	[Fact]
 	public async Task EveryToolIsListedAndWorksOnTheCallersOwnProject() {
 		var names = manager.Tools.SpecsFor(worker).Select(t => t.Name).ToList();
-		foreach(var name in new[] { "board_read", "card_create", "card_update", "card_move", "card_archive", "card_evidence", "card_decide", "card_reply" })
+		foreach(var name in new[] { "board_read", "card_create", "card_update", "card_move", "card_archive", "card_evidence", "card_decide", "card_reply", "card_work" })
 			Assert.Contains(name, names);
 		// A chat with no project still sees the tools; it gets a refusal when it calls one.
 		Assert.Contains("board_read", manager.Tools.SpecsFor(chat).Select(t => t.Name));

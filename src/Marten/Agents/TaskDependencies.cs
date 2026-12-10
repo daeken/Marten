@@ -28,6 +28,11 @@ public sealed partial class AgentManager {
 			}
 		}
 		foreach(var agent in changed) Publish(new { type = "tasks", agentId = agent.AgentId });
+		// The task's own write and its wake fanout are already durable and announced: mechanical board evidence
+		// comes last, outside taskGate, and never turns a completion into a failure. A task without a check, or
+		// one nobody named on a card, writes nothing.
+		if(state == TaskState.Done && result.Before.State != TaskState.Done)
+			Board.TaskEvidence.Record(this, owner, result.After);
 		return result;
 	}
 
