@@ -107,10 +107,12 @@ internal static class BoardEndpoints {
 			return Card(store, card);
 		})).AllowPaired();
 
+		// The card mutation is the record; the event and the wake only tell the project's orchestrator to act on it.
 		routes.MapPost("/cards/{cardId}/decisions/{decisionId}/answer", (string projectId, string cardId, string decisionId, DecisionAnswerInput answer) => Run(() => {
 			var store = Store(manager);
 			var card = store.AnswerDecision(projectId, cardId, decisionId, answer, Actor);
 			Publish(manager, store, projectId);
+			Answered(manager, projectId, card, decisionId);
 			return Card(store, card);
 		})).AllowPaired();
 
@@ -224,13 +226,48 @@ internal static class BoardEndpoints {
 	/// </summary>
 	static void Wake(AgentManager manager, BoardStore store, string projectId, string cardId) {
 		try {
-			if(manager.GetProject(projectId)?.Info.OrchestratorId is not { } orchestratorId || manager.Get(orchestratorId) is not { } orchestrator) return;
-			// A closed orchestrator stays closed rather than being reopened by a card message.
-			if(orchestrator.Info.Closed) return;
-			orchestrator.Send(new Inbound("Sera", WakeText(store, projectId, cardId), SendMode.Queued, "card-message"));
+			Wake(manager, projectId, WakeText(store, projectId, cardId), "card-message");
 		} catch(BoardException) {
 			// Chat must not fail because the board's files could not be read for the wake.
 		}
+	}
+
+	/// <summary>
+	/// One event and one queued message per answered decision, so the project's orchestrator can act without polling.
+	/// The answer is already written and versioned: neither half of this can fail it.
+	/// </summary>
+	static void Answered(AgentManager manager, string projectId, BoardCard card, string decisionId) {
+		manager.Publish(new { type = "decision-answered", projectId, cardId = card.Id, decisionId });
+		if(card.Decisions.FirstOrDefault(d => d.Id == decisionId) is not { } decision) return;
+		try {
+			Wake(manager, projectId, AnsweredText(card, decision), "decision-answered");
+		} catch(Exception e) when(e is IOException or UnauthorizedAccessException or JsonException) {
+			// The answer is written and versioned; a message that cannot be queued must not turn it into an error.
+			Console.Error.WriteLine($"Unable to wake {projectId}'s orchestrator about answered decision {decisionId} ({e.GetType().Name}).");
+		}
+	}
+
+	/// <summary>Names the card, the question and what was chosen; the answer itself already names who answered.</summary>
+	static string AnsweredText(BoardCard card, DecisionItem decision) {
+		var text = new StringBuilder();
+		text.Append($"Sera answered a decision on card {card.Id} \"{BoardScope.OneLine(card.Title)}\": ");
+		text.Append($"{BoardScope.OneLine(decision.Question)}\n");
+		text.Append($"Chosen: {BoardScope.OneLine(decision.Answer) ?? ""}");
+		if(decision.Blocking) text.Append(" (blocking)");
+		text.Append("\nThe answer is on the card and its board version moved; no reply is needed for the record. ");
+		text.Append("Act on the answer — update the card, the plan or a task agent's brief — and use card_reply if Sera should hear the outcome.");
+		return text.ToString();
+	}
+
+	/// <summary>
+	/// Queue one message to the project's orchestrator. A project with no orchestrator, or one that is closed, is not an
+	/// error: the card is the record either way, and a paused orchestrator simply holds the message until it runs.
+	/// </summary>
+	static void Wake(AgentManager manager, string projectId, string text, string reason) {
+		if(manager.GetProject(projectId)?.Info.OrchestratorId is not { } orchestratorId || manager.Get(orchestratorId) is not { } orchestrator) return;
+		// A closed orchestrator stays closed rather than being reopened by a card.
+		if(orchestrator.Info.Closed) return;
+		orchestrator.Send(new Inbound("Sera", text, SendMode.Queued, reason));
 	}
 
 	static string WakeText(BoardStore store, string projectId, string cardId) {
