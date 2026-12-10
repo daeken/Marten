@@ -28,20 +28,36 @@ public sealed partial class BoardStore(Func<AgentManager> manager) {
 
 	/// <summary>
 	/// The card as a reader should see it: every work item naming a task carries that task's title, looked up on the
-	/// agent that owns it. The copy is for the response only, so the stored item keeps its shape; an unknown agent or a
-	/// task that no longer exists leaves the item with no title, and it still reads by its number.
+	/// agent that owns it, and every item naming an agent carries that agent's live status. The copy is for the response
+	/// only, so the stored item keeps its shape; an unknown agent, a closed one, or a task that no longer exists leaves
+	/// the item with no title or no status, and it still reads by its number.
 	/// </summary>
-	public BoardCard WithWorkTitles(BoardCard card) {
+	public BoardCard WithLiveWork(BoardCard card) {
 		if(card.Work.Count == 0) return card;
 		var changed = false;
 		var work = new List<WorkItem>(card.Work.Count);
 		foreach(var item in card.Work) {
 			var title = BoardWorkKinds.NamedTask(item) is { } taskId && manager().Get(item.AgentId)?.GetTask(taskId)?.Title is { Length: > 0 } known
 				? known : null;
-			if(!string.Equals(title, item.TaskTitle, StringComparison.Ordinal)) changed = true;
-			work.Add(item with { TaskTitle = title });
+			var status = LiveAgentStatus(item.AgentId);
+			if(!string.Equals(title, item.TaskTitle, StringComparison.Ordinal) || !Equals(status, item.AgentStatus)) changed = true;
+			work.Add(item with { TaskTitle = title, AgentStatus = status });
 		}
 		return changed ? card with { Work = work } : card;
+	}
+
+	/// <summary>
+	/// The agent a work item names as it is now: its status, its status line and the first open task on its list, which is
+	/// the one it is on. An item naming no agent, or one that is unknown or closed, has none. Nothing is written.
+	/// </summary>
+	AgentStatusView? LiveAgentStatus(string? agentId) {
+		if(string.IsNullOrWhiteSpace(agentId) || manager().Get(agentId) is not { } agent || agent.Info.Closed) return null;
+		var task = agent.Tasks.FirstOrDefault(t => t.State == TaskState.Open);
+		return new AgentStatusView {
+			Status = agent.Status,
+			Detail = agent.StatusDetail,
+			Task = task?.Title is { Length: > 0 } title ? title : null,
+		};
 	}
 
 	/// <summary>The board's current version; also the cheapest way to learn that a project exists.</summary>
@@ -608,7 +624,9 @@ public sealed partial class BoardStore(Func<AgentManager> manager) {
 			State = string.IsNullOrWhiteSpace(a.State) ? BoardStates.Pending : a.State,
 		}).ToList(),
 		Labels = card.Labels ?? [], Links = card.Links ?? [], Dependencies = card.Dependencies ?? [],
-		Evidence = card.Evidence ?? [], Work = card.Work ?? [],
+		Evidence = card.Evidence ?? [],
+		// A served status is derived, never stored: a hand-written board.json cannot smuggle one in.
+		Work = (card.Work ?? []).Select(item => item.AgentStatus == null ? item : item with { AgentStatus = null }).ToList(),
 		Decisions = (card.Decisions ?? []).Select(d => d with { Options = d.Options ?? [] }).ToList(),
 	};
 
