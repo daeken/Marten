@@ -213,9 +213,11 @@ public class BoardToolTests : IAsyncLifetime {
 		Success(created);
 		var cardId = CardId(created.Text);
 
+		var version = manager.Boards!.Version(ProjectId(worker));
 		var updated = await Call(worker, "card_update", new { cardId, column = "Completed", progress = "done", labels = new[] { "one" } });
 		Success(updated);
 		Assert.Contains("column: Completed", updated.Text);
+		Assert.Equal(version + 1, manager.Boards!.Version(ProjectId(worker)));
 
 		var detail = await Call(worker, "board_read", new { cardId });
 		Success(detail);
@@ -257,7 +259,7 @@ public class BoardToolTests : IAsyncLifetime {
 		store.PatchCard(projectId, card.Id, new CardPatch { Title = Optional<string>.Of("edited by Sera") }, null, read.UpdatedAt, "Sera");
 
 		var conflict = Assert.Throws<ToolException>(() =>
-			new BoardAccess(manager).Patch(projectId, card.Id, "agent echo", null, null, null, null, null, null, read.UpdatedAt, worker));
+			new BoardAccess(manager).Patch(projectId, card.Id, "agent echo", null, null, null, null, null, null, null, read.UpdatedAt, worker));
 		Assert.Contains("Not changed", conflict.Message);
 		Assert.Contains($"v{version + 1}", conflict.Message);
 		Assert.Contains($"board_read cardId={card.Id}", conflict.Message);

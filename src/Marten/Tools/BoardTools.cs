@@ -205,10 +205,11 @@ sealed class BoardAccess(AgentManager manager) {
 		}, BoardScope.Actor(actor))));
 
 	public CardText Patch(string projectId, string cardId, string? title, string? description, string? spec,
-		IReadOnlyList<string>? acceptance, int? priority, IReadOnlyList<string>? labels, string? progress,
+		IReadOnlyList<string>? acceptance, int? priority, IReadOnlyList<string>? labels, string? progress, string? columnId,
 		DateTimeOffset? expectedUpdatedAt, Agent actor) =>
 		Map(Translate(() => Store.PatchCard(projectId, cardId, new CardPatch {
 			Title = Set(title), Description = Set(description), Spec = Set(spec), Progress = Set(progress),
+			ColumnId = columnId == null ? default : Optional<string>.Of(columnId),
 			Acceptance = acceptance == null ? default : Optional<List<AcceptanceItem>>.Of(acceptance.Select(text => new AcceptanceItem { Text = text }).ToList()),
 			Priority = priority == null ? default : Optional<int?>.Of(priority),
 			Labels = labels == null ? default : Optional<List<string>>.Of(labels.ToList()),
@@ -391,14 +392,10 @@ internal sealed class CardUpdateTool(Func<AgentManager> manager) : ITool {
 		if(labels != null) changed.Add("labels");
 		if(progress != null) changed.Add("progress");
 		if(columnId != null) changed.Add($"column: {board.Columns.FirstOrDefault(x => x.Id == columnId).Title}");
-		// Patch under the card's own version, so an edit you never saw is refused. A combined column change
-		// follows as a move without a version: the patch has already bumped the board, and position is not
-		// worth a second stale-version refusal.
-		var patched = title != null || description != null || spec != null || acceptance != null || priority != null || labels != null || progress != null;
-		var card = patched
-			? call.Store.Patch(call.Project.Info.Id, cardId, title, description, spec, acceptance, priority, labels, progress, current.UpdatedAt, call.Agent)
-			: current;
-		if(columnId != null) card = call.Store.Move(call.Project.Info.Id, cardId, columnId, null, patched ? null : board.Version, call.Agent);
+		// One patch under the card's own version: an edit you never saw is refused, and a column change lands
+		// with the rest of the update instead of as a second, unguarded mutation.
+		var card = call.Store.Patch(call.Project.Info.Id, cardId, title, description, spec, acceptance, priority, labels, progress,
+			columnId, current.UpdatedAt, call.Agent);
 		return Task.FromResult(new ToolOutput($"Updated {card.Id}: {string.Join(", ", changed)}."));
 	}
 }
