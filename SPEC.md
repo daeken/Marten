@@ -247,6 +247,19 @@ The UI is how Sera watches and steers the system, so it has to show everything t
 
 **Question cards.** An orchestrator or chat agent can put a structured question to Sera as a card, and she answers on the card. The conversation shows the recorded answer immediately, even if the agent is paused; once delivered as a transcript message, it is not shown twice. Task agents cannot ask Sera directly; they pass questions up to their orchestrator.
 
+## Kanban-driven development
+
+Each project can be run through a persistent board, so Sera directs work through goals and decisions instead of only conversations. Boards, their API and their UI are built in phases; [the board contract](docs/kanban.md) holds the wire shapes and file layout.
+
+- **A board is one project's structured intention.** Ordered, freeform columns; ordered cards. Both Sera and the project's agents may create, edit, reorder, archive and remove them. Five default columns are a starting point, never an enforced workflow.
+- **Cards are human-level outcomes, not work orders.** A card carries a title, Markdown description and specification, acceptance criteria, priority, labels, links, dependencies and an optional parent, plus progress, evidence, open decisions, associated agent work and history. Only a title is required. A card may span dozens of agent sessions and a task may serve several cards; the board is an abstraction over execution, not a mirror of it.
+- **Column names carry no behaviour.** Moving a card never starts, stops or cancels an agent, and no workflow stage is inferred from a title. Any automation must be explicit configuration on the board.
+- **Placement and execution are distinct.** A card can sit in an in-progress column with nothing running, or have unmet dependencies without sitting in a blocked column. Execution state shown next to a card is derived from the existing agent and task state, never stored as a second source of truth.
+- **Durable, versioned, concurrent.** Board state lives beside the project in `~/.marten` as plain files, survives orchestrator restarts and context loss, and is written only through one store that serialises mutations, bumps a monotonic version and appends human-readable history. Concurrent edits from Sera and agents must not silently overwrite each other: a stale expected version is refused with the current version, and the client must re-read. Archive keeps history; it never deletes, cancels or orphans running work.
+- **Same model for everyone.** The UI and agents use one HTTP API with the same authority rules as the rest of Marten: operator/paired authority for every board route, no outside or anonymous access, and board access grants no execution, spending or repository rights. Agents may only touch their own project's board.
+- **The orchestrator treats the board as authoritative** for the project's stated intentions and priorities, keeps routine implementation in tasks rather than flooding the board, records evidence and progress in outcome terms, and asks Sera structured questions when a consequential decision is hers. User constraints and priorities win over its own preferences.
+- **Cheap by default.** Structured state exists so project management does not need to re-read long histories. Mechanical updates stay deterministic, events drive refresh, and routine orchestration should suit inexpensive models.
+
 ## Not day 0
 
 Nothing below is built on day 0. The first list may come later; the second is ruled out.
