@@ -313,6 +313,10 @@ sealed class BoardAccess(AgentManager manager) {
 	public CardText Archive(string projectId, string cardId, bool archived, Agent actor) =>
 		Map(Translate(() => Store.SetArchived(projectId, cardId, archived, BoardScope.Actor(actor)), cardId));
 
+	/// <summary>One agent message on a card's thread, authored as the calling agent.</summary>
+	public ThreadMessage Reply(string projectId, string cardId, string author, string text) =>
+		Translate(() => Store.Append(projectId, cardId, ThreadRoles.Agent, author, text));
+
 	public CardText Evidence(string projectId, string cardId, string kind, string target, string? summary, Agent actor) =>
 		Map(Translate(() => Store.AddEvidence(projectId, cardId, new EvidenceAdd { Kind = kind, Target = target, Summary = summary }, BoardScope.Actor(actor)), cardId));
 
@@ -559,6 +563,27 @@ internal sealed class CardEvidenceTool(Func<AgentManager> manager) : ITool {
 		if(kind.Length == 0 || target.Length == 0) throw new ToolException("Evidence needs a kind and a target.");
 		var card = call.Store.Evidence(call.Project.Info.Id, args.ReqString("cardId").Trim(), kind, target, args.OptString("summary"), call.Agent);
 		return Task.FromResult(new ToolOutput($"Added {kind} evidence {target} to {card.Id} \"{BoardScope.OneLine(card.Title)}\"."));
+	}
+}
+
+internal sealed class CardReplyTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "card_reply";
+	public string Name => ToolName;
+	public string Description =>
+		"Reply on a card's conversation thread as yourself. Sera writes on a card from its UI and this is how the conversation " +
+		"continues: the thread is the record of that conversation, not your transcript. One message, trimmed, at most 8 KiB, " +
+		"about that card. Replying changes no board state and bumps no version; put outcomes in progress and acceptance criteria.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("cardId", Schema.Str("Card id, e.g. c-1a2b3c4d.")),
+		("text", Schema.Str("The message: what you want Sera or the next reader to know. Empty is refused.")));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var call = BoardScope.Open(manager, ctx, args);
+		var cardId = args.ReqString("cardId").Trim();
+		var message = call.Store.Reply(call.Project.Info.Id, cardId, BoardScope.Actor(call.Agent), args.ReqString("text"));
+		manager().Publish(new { type = "card-message", projectId = call.Project.Info.Id, cardId, seq = message.Seq });
+		return Task.FromResult(new ToolOutput($"Replied on {cardId} as message #{message.Seq}."));
 	}
 }
 
