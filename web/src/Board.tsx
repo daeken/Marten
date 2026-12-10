@@ -208,7 +208,7 @@ export function Board({ api, project, version, refreshTick = 0, onOpenCard }: {
     const title = columnTitle.trim();
     if (!title) return;
     try {
-      applyBoard(await api.createColumn(project.id, { title, position: board?.columns.length ?? 0 }));
+      applyBoard(await api.createColumn(project.id, { title, position: board?.columns.length ?? 0 }, includeArchived));
       setColumnTitle('');
       setAddingColumn(false);
     } catch (e) {
@@ -219,7 +219,7 @@ export function Board({ api, project, version, refreshTick = 0, onOpenCard }: {
   const renameColumn = async () => {
     if (!renaming || !renaming.title.trim()) return;
     try {
-      applyBoard(await api.updateColumn(project.id, renaming.id, { title: renaming.title.trim() }));
+      applyBoard(await api.updateColumn(project.id, renaming.id, { title: renaming.title.trim() }, includeArchived));
       setRenaming(null);
     } catch (e) {
       setError(`Could not rename the column: ${(e as Error).message}`);
@@ -235,7 +235,7 @@ export function Board({ api, project, version, refreshTick = 0, onOpenCard }: {
     columns.splice(to, 0, columns.splice(from, 1)[0]);
     setBoard({ ...board, columns });
     try {
-      applyBoard(await api.moveColumn(project.id, id, to));
+      applyBoard(await api.moveColumn(project.id, id, to, includeArchived));
     } catch (e) {
       await fail('Could not move the column', e);
     }
@@ -256,7 +256,7 @@ export function Board({ api, project, version, refreshTick = 0, onOpenCard }: {
     if (!deleting) return;
     if (deleting.cards > 0 && !deleting.target) return;
     try {
-      applyBoard(await api.deleteColumn(project.id, deleting.id, deleting.cards > 0 ? deleting.target : undefined));
+      applyBoard(await api.deleteColumn(project.id, deleting.id, deleting.cards > 0 ? deleting.target : undefined, includeArchived));
       setDeleting(null);
     } catch (e) {
       setError(`Could not delete the column: ${(e as Error).message}`);

@@ -123,15 +123,23 @@ test('the card menu moves a card with the sparse position the move route takes',
   await until(() => [...main.querySelectorAll('.board-col')][1].textContent.includes('Add XFS support'));
 });
 
-test('deleting a column with cards asks where they should go', async t => {
+test('deleting a column with cards asks where they should go and keeps archived cards', async t => {
   const cards = [summary(), summary({ id: 'c-2', title: 'Boot userspace', position: 2048 })];
+  const old = summary({ id: 'c-9', columnId: 'col-done', title: 'Old work', position: 1024, archived: true });
   const calls = serve(path => {
-    if (boardRead(path)) return Response.json({ version: 2, columns, cards });
+    if (path === '/api/projects/p-1/board/columns/col-backlog?includeArchived=true') {
+      return Response.json({ version: 3, columns: [columns[1]], cards: [old, ...cards.map(c => ({ ...c, columnId: 'col-done' }))] });
+    }
+    if (boardRead(path)) return Response.json({ version: 2, columns, cards: path.includes('includeArchived=true') ? [old, ...cards] : cards });
     throw new Error(`unexpected request ${path}`);
   });
   const { render } = mount(t, createElement(Board, { api: new Api('t'), project, version: 0, onOpenCard: () => {} }));
   await render();
   await until(() => main.querySelectorAll('.bcard').length === 2);
+  await click(main.querySelector('input[type="checkbox"]'));
+  await until(() => main.textContent.includes('Old work'));
+  assert.ok(calls.some(c => boardRead(c.path) && c.path.includes('includeArchived=true')), 'the toggle refetches with archived cards');
+
   await click(main.querySelector('[aria-label="Delete Backlog"]'));
   await until(() => main.querySelector('.board-col-confirm'));
   assert.match(main.querySelector('.board-col-confirm').textContent, /holds 2 cards/);
@@ -144,6 +152,15 @@ test('deleting a column with cards asks where they should go', async t => {
   });
   assert.equal(button('Delete column').disabled, false);
   assert.equal(calls.filter(c => c.options.method === 'DELETE').length, 0);
+
+  await click(button('Delete column'));
+  await until(() => calls.some(c => c.options.method === 'DELETE'));
+  const remove = calls.find(c => c.options.method === 'DELETE');
+  assert.equal(remove.path, '/api/projects/p-1/board/columns/col-backlog?includeArchived=true');
+  assert.deepEqual(remove.body, { targetColumnId: 'col-done' });
+  await until(() => main.querySelectorAll('.board-col').length === 1);
+  assert.match(main.textContent, /Old work/, 'the archived card survives the column mutation');
+  assert.equal(main.querySelectorAll('.bcard').length, 3);
 });
 
 test('card detail renders markdown, saves with the loaded updatedAt and surfaces a 409', async t => {
