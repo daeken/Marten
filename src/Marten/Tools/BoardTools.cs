@@ -1,0 +1,498 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using Marten.Agents;
+using Marten.Board;
+using Marten.Projects;
+
+namespace Marten.Tools;
+
+/// <summary>The caller, their project and the board store, once a board tool has established they may use it.</summary>
+readonly record struct BoardCall(BoardAccess Store, Project Project, Agent Agent);
+
+/// <summary>
+/// Shared rules for the board tools: whose board a call may touch, the bounds on what comes back and
+/// how a card reads as text. A tool resolves the caller's project; naming another project is refused.
+/// Board access never grants spawning, messaging, spending or repository authority.
+/// </summary>
+static class BoardScope {
+	internal const int DefaultLimit = 50, MaxLimit = 200, DetailHistory = 5;
+	internal const int RowTitleChars = 120, RowProgressChars = 100, TextChars = 2000, ListItems = 20;
+
+	/// <summary>The caller's project and the board store, or a refusal. A chat with no project has no board.</summary>
+	internal static BoardCall Open(Func<AgentManager> manager, IToolContext ctx, JsonObject args) {
+		var agent = ctx as Agent ?? throw new ToolException("Board tools need an agent.");
+		var own = agent.Info.ProjectId;
+		if(own == null)
+			throw new ToolException("You have no project, so you have no board. Boards belong to projects; a chat that isn't in one can't read or change a board.");
+		var m = manager();
+		var project = m.GetProject(own) ?? throw new ToolException($"Your project ({own}) isn't loaded, so its board is unavailable right now.");
+		if(args.OptString("project") is { Length: > 0 } requested) {
+			requested = requested.Trim();
+			if(requested == project.Info.Id || string.Equals(requested, project.Info.Name, StringComparison.OrdinalIgnoreCase))
+				return new BoardCall(new BoardAccess(m), project, agent);
+			var other = m.Projects.FirstOrDefault(p => p.Info.Id == requested || string.Equals(p.Info.Name, requested, StringComparison.OrdinalIgnoreCase));
+			throw other != null
+				? new ToolException($"Board tools only reach your own project's board. You're in {project.Info.Id}; {other.Info.Id} is a different project.")
+				: new ToolException($"No project {requested}. Board tools only reach your own project's board ({project.Info.Id}).");
+		}
+		return new BoardCall(new BoardAccess(m), project, agent);
+	}
+
+	/// <summary>How the history log records this agent: its name, then its id.</summary>
+	internal static string Actor(Agent agent) => $"{agent.Info.Name} ({agent.Info.Id})";
+
+	/// <summary>A column id from an id or a title, or an error naming the columns.</summary>
+	internal static string ColumnId(IReadOnlyList<(string Id, string Title)> columns, string text) {
+		text = text.Trim();
+		var byId = columns.FirstOrDefault(c => string.Equals(c.Id, text, StringComparison.OrdinalIgnoreCase));
+		if(byId.Id != null) return byId.Id;
+		var byTitle = columns.FirstOrDefault(c => string.Equals(c.Title, text, StringComparison.OrdinalIgnoreCase));
+		if(byTitle.Id != null) return byTitle.Id;
+		throw new ToolException($"No column {text}. Columns: {string.Join(", ", columns.Select(c => $"{c.Title} ({c.Id})"))}.");
+	}
+
+	internal static string? OneLine(string? text) =>
+		string.IsNullOrWhiteSpace(text) ? null : string.Join(" ", text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)).Trim();
+
+	internal static string Clip(string? text, int max) {
+		if(string.IsNullOrEmpty(text)) return "";
+		return text.Length <= max ? text : text[..max] + $"… (+{text.Length - max:N0} chars)";
+	}
+
+	internal static string When(DateTimeOffset value) => value.ToUniversalTime().ToString("yyyy-MM-dd HH:mm'Z'");
+	internal static string When(DateTimeOffset? value) => value is { } v ? When(v) : "unknown";
+
+	/// <summary>An optional list of strings; null when the argument is absent or null.</summary>
+	internal static List<string>? Strings(JsonObject args, string name) =>
+		args[name] is JsonArray array
+			? array.Select(n => n is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : "").Where(s => s.Length > 0).ToList()
+			: null;
+
+	internal static bool? Flag(JsonObject args, string name) => args[name] is JsonValue v && v.TryGetValue<bool>(out var b) ? b : null;
+
+	/// <summary>A schema for an optional array of strings.</summary>
+	internal static JsonObject StringList(string description, string item) => new() {
+		["type"] = new JsonArray("array", "null"), ["items"] = Schema.Str(item), ["description"] = description,
+	};
+
+	/// <summary>A schema for an optional boolean.</summary>
+	internal static JsonObject NullableFlag(string description) => new() {
+		["type"] = new JsonArray("boolean", "null"), ["description"] = description,
+	};
+
+	internal static string Columns(IReadOnlyList<(string Id, string Title)> columns) => string.Join(", ", columns.Select(c => c.Title));
+
+	/// <summary>One card summary as a line, starting with the id so the model can act on it.</summary>
+	internal static string Line(CardText card) {
+		var facts = new List<string>();
+		if(card.Priority is { } priority) facts.Add($"p{priority}");
+		if(card.AcceptanceTotal > 0) facts.Add($"{card.AcceptanceMet}/{card.AcceptanceTotal} acceptance");
+		if(card.Labels.Count > 0) facts.Add("labels: " + string.Join(",", card.Labels));
+		if(card.BlockingDecisions == 1) facts.Add("blocking decision");
+		else if(card.BlockingDecisions > 1) facts.Add($"{card.BlockingDecisions} blocking decisions");
+		if(card.Dependencies.Count > 0) facts.Add(card.Dependencies.Count == 1 ? "1 dependency" : $"{card.Dependencies.Count} dependencies");
+		if(card.Archived) facts.Add("archived");
+		if(OneLine(card.Progress) is { } progress) facts.Add("progress: " + Clip(progress, RowProgressChars));
+		var line = $"- {card.Id} [{card.ColumnTitle ?? card.ColumnId}] {Clip(OneLine(card.Title), RowTitleChars)}";
+		return facts.Count == 0 ? line : line + " — " + string.Join(" · ", facts);
+	}
+
+	/// <summary>A whole card: what it is, what backs it, what it waits on, and its recent history.</summary>
+	internal static string Detail(Project project, CardText card) {
+		var sb = new StringBuilder();
+		sb.Append($"{card.Id} {OneLine(card.Title)}\n");
+		var facts = new List<string> { $"column: {card.ColumnTitle ?? card.ColumnId}" };
+		if(card.Position is { } position) facts.Add($"position {position}");
+		if(card.Priority is { } priority) facts.Add($"priority {priority}");
+		if(card.Labels.Count > 0) facts.Add("labels: " + string.Join(", ", card.Labels));
+		facts.Add($"updated {When(card.UpdatedAt)}{(card.UpdatedBy is { Length: > 0 } by ? $" by {by}" : "")}");
+		if(card.Archived) facts.Add("archived");
+		if(card.ParentId is { Length: > 0 } parent) facts.Add($"child of {parent}");
+		sb.Append(string.Join(" · ", facts)).Append('\n');
+		if(card.AcceptanceTotal > 0 || card.Acceptance.Count > 0)
+			sb.Append($"acceptance: {card.AcceptanceMet}/{card.AcceptanceTotal} met\n");
+		foreach(var criterion in card.Acceptance.Take(ListItems)) sb.Append("- ").Append(criterion).Append('\n');
+		if(card.Acceptance.Count > ListItems) sb.Append($"[…{card.Acceptance.Count - ListItems} more acceptance criteria]\n");
+		var pointer = Path.Combine(project.Directory, "board", "board.json");
+		Block(sb, "description", card.Description, pointer);
+		Block(sb, "spec", card.Spec, pointer);
+		Block(sb, "progress", card.Progress, pointer);
+		Section(sb, "links", card.Links);
+		if(card.Dependencies.Count > 0) sb.Append("dependencies: ").Append(string.Join(", ", card.Dependencies)).Append('\n');
+		Section(sb, $"decisions ({card.Decisions.Count}, {card.BlockingDecisions} blocking)", card.Decisions, always: true);
+		Section(sb, "evidence", card.Evidence);
+		Section(sb, "work", card.Work);
+		Section(sb, "history", card.History);
+		return sb.ToString().TrimEnd();
+	}
+
+	static void Block(StringBuilder sb, string label, string? text, string pointer) {
+		if(string.IsNullOrWhiteSpace(text)) return;
+		if(text.Length <= TextChars) {
+			sb.Append(label).Append(": ").Append(text.TrimEnd()).Append('\n');
+			return;
+		}
+		sb.Append(label).Append(": ").Append(text[..TextChars].TrimEnd()).Append('\n');
+		sb.Append($"[…{text.Length - TextChars:N0} more characters; the full text is in {pointer}]\n");
+	}
+
+	static void Section(StringBuilder sb, string label, IReadOnlyList<string> items, bool always = false) {
+		if(items.Count == 0 && !always) return;
+		sb.Append(label).Append(":");
+		if(items.Count == 0) {
+			sb.Append(" none\n");
+			return;
+		}
+		sb.Append('\n');
+		foreach(var item in items.Take(ListItems)) sb.Append("- ").Append(item).Append('\n');
+		if(items.Count > ListItems) sb.Append($"[…{items.Count - ListItems} more]\n");
+	}
+}
+
+/// <summary>A card as the tools print it. A summary read leaves the detail fields empty.</summary>
+sealed record CardText {
+	public required string Id { get; init; }
+	public required string ColumnId { get; init; }
+	public string? ColumnTitle { get; init; }
+	public required string Title { get; init; }
+	public int? Position { get; init; }
+	public int? Priority { get; init; }
+	public IReadOnlyList<string> Labels { get; init; } = [];
+	public int AcceptanceMet { get; init; }
+	public int AcceptanceTotal { get; init; }
+	public bool Archived { get; init; }
+	public DateTimeOffset? UpdatedAt { get; init; }
+	public string? UpdatedBy { get; init; }
+	public string? Progress { get; init; }
+	public string? ParentId { get; init; }
+	public int BlockingDecisions { get; init; }
+	public IReadOnlyList<string> Dependencies { get; init; } = [];
+	public IReadOnlyList<string> Acceptance { get; init; } = [];
+	public string? Description { get; init; }
+	public string? Spec { get; init; }
+	public IReadOnlyList<string> Links { get; init; } = [];
+	public IReadOnlyList<string> Evidence { get; init; } = [];
+	public IReadOnlyList<string> Decisions { get; init; } = [];
+	public IReadOnlyList<string> Work { get; init; } = [];
+	public IReadOnlyList<string> History { get; init; } = [];
+}
+
+/// <summary>
+/// <see cref="Marten.Board"/> narrowed to what these tools do. Store failures become tool errors and
+/// a stale version becomes one refusal naming the current version, never a blind retry.
+/// </summary>
+sealed class BoardAccess(AgentManager manager) {
+	BoardStore Store => manager.Boards ?? throw new ToolException("This build has no board store, so the project board is unavailable.");
+
+	public (int Version, IReadOnlyList<(string Id, string Title)> Columns, IReadOnlyList<CardText> Cards) Read(string projectId, bool includeArchived) {
+		var board = Translate(() => Store.Read(projectId, includeArchived));
+		return (board.Version, board.Columns.Select(c => (c.Id, c.Title)).ToList(),
+			board.Cards.Select(c => Map(c, Title(board.Columns, c.ColumnId))).ToList());
+	}
+
+	/// <summary>One card in full, including its recent history and its column's title.</summary>
+	public CardText Card(string projectId, string cardId) {
+		var board = Translate(() => Store.Read(projectId, true));
+		var card = Translate(() => Store.Card(projectId, cardId)) ?? throw new ToolException($"No card {cardId} on this board.");
+		var history = Translate(() => Store.History(projectId, cardId, BoardScope.DetailHistory, null)).Entries;
+		return Map(card, Title(board.Columns, card.ColumnId), history);
+	}
+
+	public CardText Create(string projectId, string title, string? columnId, string? description, IReadOnlyList<string>? acceptance, Agent actor) =>
+		Map(Translate(() => Store.CreateCard(projectId, new CardCreate {
+			Title = title, ColumnId = columnId, Description = description,
+			Acceptance = acceptance?.Select(text => new AcceptanceItem { Text = text }).ToList(),
+		}, BoardScope.Actor(actor))));
+
+	public CardText Patch(string projectId, string cardId, string? title, string? description, string? spec,
+		IReadOnlyList<string>? acceptance, int? priority, IReadOnlyList<string>? labels, string? progress,
+		DateTimeOffset? expectedUpdatedAt, Agent actor) =>
+		Map(Translate(() => Store.PatchCard(projectId, cardId, new CardPatch {
+			Title = Set(title), Description = Set(description), Spec = Set(spec), Progress = Set(progress),
+			Acceptance = acceptance == null ? default : Optional<List<AcceptanceItem>>.Of(acceptance.Select(text => new AcceptanceItem { Text = text }).ToList()),
+			Priority = priority == null ? default : Optional<int?>.Of(priority),
+			Labels = labels == null ? default : Optional<List<string>>.Of(labels.ToList()),
+		}, null, expectedUpdatedAt, BoardScope.Actor(actor)), cardId));
+
+	public CardText Move(string projectId, string cardId, string columnId, int? position, int? expectedVersion, Agent actor) =>
+		Map(Translate(() => Store.MoveCard(projectId, cardId, columnId, position, expectedVersion, BoardScope.Actor(actor)), cardId));
+
+	public CardText Archive(string projectId, string cardId, bool archived, Agent actor) =>
+		Map(Translate(() => Store.SetArchived(projectId, cardId, archived, BoardScope.Actor(actor)), cardId));
+
+	public CardText Evidence(string projectId, string cardId, string kind, string target, string? summary, Agent actor) =>
+		Map(Translate(() => Store.AddEvidence(projectId, cardId, new EvidenceAdd { Kind = kind, Target = target, Summary = summary }, BoardScope.Actor(actor)), cardId));
+
+	public CardText Decide(string projectId, string cardId, string question, IReadOnlyList<string> options, string? recommendation, bool blocking, Agent actor) =>
+		Map(Translate(() => Store.AskDecision(projectId, cardId, new DecisionAsk {
+			Question = question, Recommendation = recommendation, Blocking = blocking,
+			Options = options.Select(label => new DecisionOption { Label = label }).ToList(),
+		}, BoardScope.Actor(actor)), cardId));
+
+	/// <summary>Store failures as tool errors. A stale version is reported with its current version, not retried.</summary>
+	static T Translate<T>(Func<T> call, string? cardId = null) {
+		try { return call(); }
+		catch(BoardVersionConflict e) {
+			throw new ToolException($"Not changed: {e.Message} The board is now v{e.Version}. " +
+				$"Read the card again with board_read{(cardId != null ? $" cardId={cardId}" : "")}, then reapply what still applies.");
+		}
+		catch(BoardException e) { throw new ToolException(e.Message); }
+	}
+
+	static Optional<string> Set(string? value) => value == null ? default : Optional<string>.Of(value);
+
+	static string? Title(IReadOnlyList<BoardColumn> columns, string columnId) =>
+		columns.FirstOrDefault(c => c.Id == columnId)?.Title;
+
+	static CardText Map(BoardCard card, string? columnTitle = null, IReadOnlyList<BoardHistoryItem>? history = null) => new() {
+		Id = card.Id, ColumnId = card.ColumnId, ColumnTitle = columnTitle, Title = card.Title,
+		Position = card.Position, Priority = card.Priority, Labels = card.Labels,
+		AcceptanceMet = card.Acceptance.Count(a => Met(a.State)), AcceptanceTotal = card.Acceptance.Count,
+		Archived = card.Archived, UpdatedAt = card.UpdatedAt, UpdatedBy = card.UpdatedBy, Progress = card.Progress,
+		ParentId = card.ParentId,
+		BlockingDecisions = card.Decisions.Count(d => d.Blocking && string.Equals(d.State, BoardStates.Open, StringComparison.OrdinalIgnoreCase)),
+		Dependencies = card.Dependencies.Select(d => $"{d.CardId} {d.Kind}").ToList(),
+		Acceptance = card.Acceptance.Select(a => $"{State(a.State)} {a.Id}: {a.Text}").ToList(),
+		Description = card.Description, Spec = card.Spec,
+		Links = card.Links.Select(l => $"{l.Kind}: {l.Target}{(l.Title is { Length: > 0 } t ? $" ({t})" : "")}").ToList(),
+		Evidence = card.Evidence.Select(e => $"{e.Kind} {e.Target}{(e.Summary is { Length: > 0 } s ? $": {BoardScope.Clip(BoardScope.OneLine(s), 300)}" : "")} (by {e.By}, {BoardScope.When(e.At)})").ToList(),
+		Decisions = card.Decisions.Select(Decision).ToList(),
+		Work = card.Work.Select(w => $"{w.AgentId}{(w.Task is { Length: > 0 } t ? $" task {t}" : "")}{(w.Note is { Length: > 0 } n ? $": {n}" : "")} ({BoardScope.When(w.At)})").ToList(),
+		History = history?.Select(h => $"{BoardScope.When(h.Entry.At)} {h.Entry.Actor}: {h.Entry.Action} — {h.Entry.Summary}").ToList() ?? [],
+	};
+
+	static bool Met(string state) => string.Equals(state, BoardStates.Met, StringComparison.OrdinalIgnoreCase);
+	static string State(string state) => Met(state) ? BoardStates.Met : BoardStates.Pending;
+
+	static string Decision(DecisionItem decision) {
+		var options = string.Join(" / ", decision.Options.Select(o => o.Label));
+		var recommendation = decision.Recommendation is { Length: > 0 } r ? $"; recommended: {r}" : "";
+		var answer = decision.Answer is { Length: > 0 } a ? $"; answered: {a}" : "";
+		return $"{decision.Id} {(decision.Blocking ? "blocking " : "")}{decision.State}: {BoardScope.Clip(BoardScope.OneLine(decision.Question), 300)}" +
+			$" — options: {options}{recommendation}{answer} (asked {BoardScope.When(decision.At)})";
+	}
+}
+internal sealed class BoardReadTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "board_read";
+	public string Name => ToolName;
+	public string Description =>
+		"Read this project's board: its columns and card summaries (id, column, title, priority, labels, acceptance progress, " +
+		"blocking decisions, dependencies), in column order and position. Give cardId for one card in full: description, spec, " +
+		"acceptance criteria, progress, evidence, decisions, associated work and recent history. The board is the project's " +
+		"human-level statement of intent; cards are outcomes, not work orders. Lists 50 cards unless you raise limit (at most 200); " +
+		"narrow with column or label.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("column", Schema.Str("Only cards in this column, by id or title. Null for all columns.", nullable: true)),
+		("label", Schema.Str("Only cards carrying this label. Null for all.", nullable: true)),
+		("cardId", Schema.Str("One card's id, for that card in full. Null to list cards.", nullable: true)),
+		("includeArchived", BoardScope.NullableFlag("Include archived cards. Null or false hides them.")),
+		("limit", Schema.Int($"Most cards to list. Null for {BoardScope.DefaultLimit}; at most {BoardScope.MaxLimit}.", nullable: true)));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var call = BoardScope.Open(manager, ctx, args);
+		var projectId = call.Project.Info.Id;
+		if(args.OptString("cardId") is { Length: > 0 } cardId)
+			return Task.FromResult(new ToolOutput(BoardScope.Detail(call.Project, call.Store.Card(projectId, cardId.Trim()))));
+		var includeArchived = BoardScope.Flag(args, "includeArchived") ?? false;
+		var board = call.Store.Read(projectId, includeArchived);
+		var columnFilter = args.OptString("column") is { Length: > 0 } column ? BoardScope.ColumnId(board.Columns, column) : null;
+		var label = args.OptString("label")?.Trim();
+		var limit = Math.Clamp(args.OptInt("limit") ?? BoardScope.DefaultLimit, 1, BoardScope.MaxLimit);
+		var order = board.Columns.Select((c, i) => (c.Id, Index: i)).ToDictionary(x => x.Id, x => x.Index);
+		var matching = board.Cards
+			.Where(c => columnFilter == null || c.ColumnId == columnFilter)
+			.Where(c => string.IsNullOrEmpty(label) || c.Labels.Contains(label, StringComparer.OrdinalIgnoreCase))
+			.OrderBy(c => order.TryGetValue(c.ColumnId, out var index) ? index : int.MaxValue)
+			.ThenBy(c => c.Position ?? 0)
+			.ToList();
+		var text = new StringBuilder();
+		text.Append($"Board {projectId} (v{board.Version}) — {BoardScope.Columns(board.Columns)} ({board.Columns.Count} columns)\n");
+		text.Append(matching.Count == 0
+			? $"No cards {(columnFilter != null || label != null ? "match" : "yet")}{(includeArchived ? "" : "; archived cards hidden")}. Create one with card_create.\n"
+			: $"{matching.Count} card{(matching.Count == 1 ? "" : "s")}, {(includeArchived ? "including archived" : "archived hidden")}; listing {Math.Min(limit, matching.Count)}.\n");
+		foreach(var card in matching.Take(limit)) text.Append(BoardScope.Line(card)).Append('\n');
+		if(matching.Count > limit)
+			text.Append($"…and {matching.Count - limit} more. Raise limit (at most {BoardScope.MaxLimit}) or filter by column or label.\n");
+		if(args.OptInt("limit") is { } asked && asked > BoardScope.MaxLimit)
+			text.Append($"limit capped at {BoardScope.MaxLimit}.\n");
+		return Task.FromResult(new ToolOutput(text.ToString().TrimEnd()));
+	}
+}
+
+internal sealed class CardCreateTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "card_create";
+	public string Name => ToolName;
+	public string Description =>
+		"Create a card on this project's board for a human-level outcome someone would recognise as done. Keep routine " +
+		"implementation in tasks; the board carries intent. Title is required; description, acceptance criteria (one criterion " +
+		"per item) and a starting column help place it. The new card's id comes back. A card never starts, stops or owns an agent.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("title", Schema.Str("What the outcome is, in a sentence.")),
+		("column", Schema.Str("Starting column, by id or title. Null for the board's default.", nullable: true)),
+		("description", Schema.Str("Markdown context: why, scope, links. Null for none.", nullable: true)),
+		("acceptance", BoardScope.StringList("Acceptance criteria, one per item. Null for none.", "A criterion that can be checked.")));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var call = BoardScope.Open(manager, ctx, args);
+		var title = args.ReqString("title").Trim();
+		if(title.Length == 0) throw new ToolException("A card needs a title.");
+		var column = args.OptString("column") is { Length: > 0 } c ? c.Trim() : null;
+		var columnId = column == null ? null : BoardScope.ColumnId(call.Store.Read(call.Project.Info.Id, true).Columns, column);
+		var card = call.Store.Create(call.Project.Info.Id, title, columnId, args.OptString("description"), BoardScope.Strings(args, "acceptance"), call.Agent);
+		return Task.FromResult(new ToolOutput($"Created {card.Id} \"{BoardScope.OneLine(card.Title)}\"{(column is { Length: > 0 } ? $" in {column}" : "")}."));
+	}
+}
+
+internal sealed class CardUpdateTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "card_update";
+	public string Name => ToolName;
+	public string Description =>
+		"Change one card: title, description, spec, acceptance criteria, priority, labels, progress or column. The tool reads " +
+		"the card first and sends the card version it read, so a human or agent edit you never saw is reported as a conflict with " +
+		"the current version instead of being overwritten. Acceptance and labels replace the whole list: pass an empty list to clear " +
+		"one. Give at least one field.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("cardId", Schema.Str("Card id, e.g. c-1a2b3c4d.")),
+		("title", Schema.Str("New title. Null to leave it.", nullable: true)),
+		("description", Schema.Str("New markdown description; empty clears it. Null to leave it.", nullable: true)),
+		("spec", Schema.Str("New markdown specification; empty clears it. Null to leave it.", nullable: true)),
+		("acceptance", BoardScope.StringList("Replacement acceptance criteria, one per item; an empty list clears them. Null to leave them.", "A criterion that can be checked.")),
+		("priority", Schema.Int("Lower is more important. Null to leave it.", nullable: true)),
+		("labels", BoardScope.StringList("Replacement labels; an empty list clears them. Null to leave them.", "A label.")),
+		("progress", Schema.Str("Short markdown status: what is done and what is outstanding; empty clears it. Null to leave it.", nullable: true)),
+		("column", Schema.Str("Move to this column, by id or title, at the end. Null to leave the column.", nullable: true)));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var title = args.OptString("title");
+		var description = args.OptString("description");
+		var spec = args.OptString("spec");
+		var acceptance = BoardScope.Strings(args, "acceptance");
+		var priority = args.OptInt("priority");
+		var labels = BoardScope.Strings(args, "labels");
+		var progress = args.OptString("progress");
+		var column = args.OptString("column") is { Length: > 0 } c ? c.Trim() : null;
+		if(title == null && description == null && spec == null && acceptance == null && priority == null && labels == null && progress == null && column == null)
+			throw new ToolException("Give at least one field to change: title, description, spec, acceptance, priority, labels, progress or column.");
+		if(title is { Length: 0 }) throw new ToolException("A card needs a title.");
+		var call = BoardScope.Open(manager, ctx, args);
+		var cardId = args.ReqString("cardId").Trim();
+		var board = call.Store.Read(call.Project.Info.Id, true);
+		var current = board.Cards.FirstOrDefault(c => c.Id == cardId) ?? throw new ToolException($"No card {cardId} on this board.");
+		var columnId = column == null ? null : BoardScope.ColumnId(board.Columns, column);
+		var changed = new List<string>();
+		if(title != null) changed.Add("title");
+		if(description != null) changed.Add("description");
+		if(spec != null) changed.Add("spec");
+		if(acceptance != null) changed.Add($"acceptance ({acceptance.Count})");
+		if(priority != null) changed.Add($"priority {priority}");
+		if(labels != null) changed.Add("labels");
+		if(progress != null) changed.Add("progress");
+		if(columnId != null) changed.Add($"column: {board.Columns.FirstOrDefault(x => x.Id == columnId).Title}");
+		// Patch under the card's own version, so an edit you never saw is refused. A combined column change
+		// follows as a move without a version: the patch has already bumped the board, and position is not
+		// worth a second stale-version refusal.
+		var patched = title != null || description != null || spec != null || acceptance != null || priority != null || labels != null || progress != null;
+		var card = patched
+			? call.Store.Patch(call.Project.Info.Id, cardId, title, description, spec, acceptance, priority, labels, progress, current.UpdatedAt, call.Agent)
+			: current;
+		if(columnId != null) card = call.Store.Move(call.Project.Info.Id, cardId, columnId, null, patched ? null : board.Version, call.Agent);
+		return Task.FromResult(new ToolOutput($"Updated {card.Id}: {string.Join(", ", changed)}."));
+	}
+}
+
+internal sealed class CardMoveTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "card_move";
+	public string Name => ToolName;
+	public string Description =>
+		"Move a card to another column, optionally at a position within it (lower is earlier; null appends). Moving a card " +
+		"changes no execution: it never starts, stops or cancels an agent. Board order is column order, then position.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("cardId", Schema.Str("Card id, e.g. c-1a2b3c4d.")),
+		("column", Schema.Str("Destination column, by id or title.")),
+		("position", Schema.Int("Position within the column; lower is earlier. Null appends.", nullable: true)));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var call = BoardScope.Open(manager, ctx, args);
+		var cardId = args.ReqString("cardId").Trim();
+		var board = call.Store.Read(call.Project.Info.Id, true);
+		var current = board.Cards.FirstOrDefault(c => c.Id == cardId) ?? throw new ToolException($"No card {cardId} on this board.");
+		var columnId = BoardScope.ColumnId(board.Columns, args.ReqString("column"));
+		var columnTitle = board.Columns.FirstOrDefault(c => c.Id == columnId).Title;
+		var card = call.Store.Move(call.Project.Info.Id, cardId, columnId, args.OptInt("position"), board.Version, call.Agent);
+		return Task.FromResult(new ToolOutput($"Moved {card.Id} to {columnTitle}."));
+	}
+}
+
+internal sealed class CardArchiveTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "card_archive";
+	public string Name => ToolName;
+	public string Description =>
+		"Archive a finished or abandoned card, or restore it with archived false. Archived cards stay on the board and in its " +
+		"history but are hidden from board_read unless includeArchived is set. Nothing is ever deleted.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("cardId", Schema.Str("Card id, e.g. c-1a2b3c4d.")),
+		("archived", BoardScope.NullableFlag("True or null to archive; false to restore.")));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var call = BoardScope.Open(manager, ctx, args);
+		var cardId = args.ReqString("cardId").Trim();
+		var archived = BoardScope.Flag(args, "archived") ?? true;
+		var card = call.Store.Archive(call.Project.Info.Id, cardId, archived, call.Agent);
+		return Task.FromResult(new ToolOutput($"{(archived ? "Archived" : "Restored")} {card.Id} \"{BoardScope.OneLine(card.Title)}\"."));
+	}
+}
+
+internal sealed class CardEvidenceTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "card_evidence";
+	public string Name => ToolName;
+	public string Description =>
+		"Attach evidence to a card so what it claims is backed by something checkable: a commit, a test run, a file, a URL or " +
+		"a note. Use it when you finish or verify a card, then record the outcome in progress and acceptance criteria.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("cardId", Schema.Str("Card id, e.g. c-1a2b3c4d.")),
+		("kind", Schema.Str("What the evidence is: commit, test, file, url, note or another short word.")),
+		("target", Schema.Str("What to look at: a commit hash, test or command, path, URL, or the note itself.")),
+		("summary", Schema.Str("One line on what it shows. Null for none.", nullable: true)));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var call = BoardScope.Open(manager, ctx, args);
+		var kind = args.ReqString("kind").Trim();
+		var target = args.ReqString("target").Trim();
+		if(kind.Length == 0 || target.Length == 0) throw new ToolException("Evidence needs a kind and a target.");
+		var card = call.Store.Evidence(call.Project.Info.Id, args.ReqString("cardId").Trim(), kind, target, args.OptString("summary"), call.Agent);
+		return Task.FromResult(new ToolOutput($"Added {kind} evidence {target} to {card.Id} \"{BoardScope.OneLine(card.Title)}\"."));
+	}
+}
+
+internal sealed class CardDecideTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "card_decide";
+	public string Name => ToolName;
+	public string Description =>
+		"Open a decision on a card: a question for a human, 2 to 6 options, your recommendation and whether it blocks the " +
+		"card. Use it for a choice only a person can make, not for status. The decision stays on the card until a human answers; " +
+		"carry on with other work rather than polling.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("cardId", Schema.Str("Card id, e.g. c-1a2b3c4d.")),
+		("question", Schema.Str("The question, short and specific.")),
+		("options", BoardScope.StringList("2 to 6 choices, a few words each; put the one you recommend first.", "A choice.")),
+		("recommendation", Schema.Str("Which option you recommend and why, in a line. Null for none.", nullable: true)),
+		("blocking", BoardScope.NullableFlag("True when the card can't go on until a human answers. Null means not blocking.")));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var call = BoardScope.Open(manager, ctx, args);
+		var options = BoardScope.Strings(args, "options");
+		if(options is not { Count: >= 2 and <= 6 }) throw new ToolException("Give 2 to 6 options.");
+		var question = args.ReqString("question").Trim();
+		if(question.Length == 0) throw new ToolException("A decision needs a question.");
+		var card = call.Store.Decide(call.Project.Info.Id, args.ReqString("cardId").Trim(), question, options,
+			args.OptString("recommendation"), BoardScope.Flag(args, "blocking") ?? false, call.Agent);
+		return Task.FromResult(new ToolOutput($"Opened a decision on {card.Id} \"{BoardScope.OneLine(card.Title)}\": {BoardScope.Clip(BoardScope.OneLine(question), 200)}. It waits for a human answer."));
+	}
+}
