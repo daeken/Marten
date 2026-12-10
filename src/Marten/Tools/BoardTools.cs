@@ -75,6 +75,64 @@ static class BoardScope {
 		["type"] = new JsonArray("array", "null"), ["items"] = Schema.Str(item), ["description"] = description,
 	};
 
+	/// <summary>An acceptance criterion as the caller gives it: its text, and a state when it said one.</summary>
+	internal readonly record struct AcceptanceInput(string Text, bool? Met);
+
+	/// <summary>
+	/// An acceptance list where each item is a criterion string or <c>{"text": "…", "state": "met"}</c>. Null when
+	/// the argument is absent or null; a state the tool does not know is an error rather than a silent pending.
+	/// </summary>
+	internal static IReadOnlyList<AcceptanceInput>? Acceptance(JsonObject args, string name) {
+		if(args[name] is not JsonArray array) return null;
+		var result = new List<AcceptanceInput>();
+		foreach(var node in array) {
+			if(node is JsonValue value && value.TryGetValue<string>(out var text)) {
+				if(text.Trim().Length > 0) result.Add(new AcceptanceInput(text.Trim(), null));
+				continue;
+			}
+			if(node is not JsonObject item)
+				throw new ToolException("Each acceptance criterion is either its text or an object {\"text\": \"…\", \"state\": \"met\"}.");
+			var criterion = item["text"] is JsonValue t && t.TryGetValue<string>(out var body) ? body.Trim() : "";
+			if(criterion.Length == 0) throw new ToolException("Every acceptance criterion needs text.");
+			result.Add(new AcceptanceInput(criterion, ParsedState(item["state"], criterion)));
+		}
+		return result;
+	}
+
+	/// <summary>The state a criterion was given, or null for none. met/yes/true close a criterion; pending is open.</summary>
+	static bool? ParsedState(JsonNode? node, string criterion) {
+		if(node == null) return null;
+		if(node is not JsonValue value)
+			throw new ToolException($"Give the acceptance state of \"{criterion}\" as the word \"met\" or \"pending\".");
+		if(value.TryGetValue<bool>(out var closed)) return closed;
+		if(!value.TryGetValue<string>(out var raw))
+			throw new ToolException($"Give the acceptance state of \"{criterion}\" as the word \"met\" or \"pending\".");
+		return raw.Trim().ToLowerInvariant() switch {
+			"" or "pending" or "open" or "todo" or "no" or "false" => false,
+			"met" or "done" or "complete" or "completed" or "yes" or "true" => true,
+			_ => throw new ToolException($"Unknown acceptance state \"{raw}\" on \"{criterion}\": use \"met\" or \"pending\"."),
+		};
+	}
+
+	/// <summary>A schema for an optional acceptance list that also takes a per-criterion state.</summary>
+	internal static JsonObject AcceptanceList(string description) => new() {
+		["type"] = new JsonArray("array", "null"),
+		["items"] = new JsonObject {
+			["oneOf"] = new JsonArray(
+				Schema.Str("A criterion that can be checked."),
+				new JsonObject {
+					["type"] = "object", ["description"] = "A criterion with its state.",
+					["properties"] = new JsonObject {
+						["text"] = Schema.Str("The criterion."),
+						["state"] = Schema.Str("\"met\" or \"pending\"."),
+					},
+					["required"] = new JsonArray("text"),
+				}
+			),
+		},
+		["description"] = description,
+	};
+
 	/// <summary>A schema for an optional boolean.</summary>
 	internal static JsonObject NullableFlag(string description) => new() {
 		["type"] = new JsonArray("boolean", "null"), ["description"] = description,
@@ -198,22 +256,56 @@ sealed class BoardAccess(AgentManager manager) {
 		return Map(card, Title(board.Columns, card.ColumnId), history);
 	}
 
-	public CardText Create(string projectId, string title, string? columnId, string? description, IReadOnlyList<string>? acceptance, Agent actor) =>
+	public CardText Create(string projectId, string title, string? columnId, string? description, IReadOnlyList<BoardScope.AcceptanceInput>? acceptance, Agent actor) =>
 		Map(Translate(() => Store.CreateCard(projectId, new CardCreate {
 			Title = title, ColumnId = columnId, Description = description,
-			Acceptance = acceptance?.Select(text => new AcceptanceItem { Text = text }).ToList(),
+			Acceptance = acceptance?.Select(item => new AcceptanceItem { Text = item.Text, State = item.Met == true ? BoardStates.Met : BoardStates.Pending }).ToList(),
 		}, BoardScope.Actor(actor))));
 
+	/// <summary>
+	/// A replacement acceptance list, merged into what the card already has so a criterion the caller kept keeps its id
+	/// and its met state. Callers replace the list wholesale; matching is by trimmed, case-insensitive text.
+	/// </summary>
 	public CardText Patch(string projectId, string cardId, string? title, string? description, string? spec,
-		IReadOnlyList<string>? acceptance, int? priority, IReadOnlyList<string>? labels, string? progress, string? columnId,
-		DateTimeOffset? expectedUpdatedAt, Agent actor) =>
-		Map(Translate(() => Store.PatchCard(projectId, cardId, new CardPatch {
+		IReadOnlyList<BoardScope.AcceptanceInput>? acceptance, int? priority, IReadOnlyList<string>? labels, string? progress, string? columnId,
+		DateTimeOffset? expectedUpdatedAt, Agent actor) {
+		var merged = acceptance == null
+			? default
+			: Optional<List<AcceptanceItem>>.Of(MergeAcceptance(Translate(() => Store.Card(projectId, cardId))?.Acceptance ?? [], acceptance));
+		return Map(Translate(() => Store.PatchCard(projectId, cardId, new CardPatch {
 			Title = Set(title), Description = Set(description), Spec = Set(spec), Progress = Set(progress),
 			ColumnId = columnId == null ? default : Optional<string>.Of(columnId),
-			Acceptance = acceptance == null ? default : Optional<List<AcceptanceItem>>.Of(acceptance.Select(text => new AcceptanceItem { Text = text }).ToList()),
+			Acceptance = merged,
 			Priority = priority == null ? default : Optional<int?>.Of(priority),
 			Labels = labels == null ? default : Optional<List<string>>.Of(labels.ToList()),
 		}, null, expectedUpdatedAt, BoardScope.Actor(actor)), cardId));
+	}
+
+	/// <summary>
+	/// The new list in the caller's order: a criterion matching an existing one by trimmed, case-insensitive text keeps that
+	/// criterion's id and, unless the caller named a state, its state; anything else starts pending with a new id.
+	/// </summary>
+	static List<AcceptanceItem> MergeAcceptance(IReadOnlyList<AcceptanceItem> existing, IReadOnlyList<BoardScope.AcceptanceInput> acceptance) {
+		var available = existing.ToList();
+		var result = new List<AcceptanceItem>(acceptance.Count);
+		foreach(var item in acceptance) {
+			var match = available.FirstOrDefault(e => Same(e.Text, item.Text));
+			if(match != null) available.Remove(match);
+			result.Add(new AcceptanceItem {
+				Id = match?.Id,
+				Text = item.Text,
+				State = item.Met switch {
+					true => BoardStates.Met,
+					false => BoardStates.Pending,
+					null => string.IsNullOrWhiteSpace(match?.State) ? BoardStates.Pending : match.State,
+				},
+			});
+		}
+		return result;
+	}
+
+	static bool Same(string? left, string? right) =>
+		string.Equals((left ?? "").Trim(), (right ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
 
 	public CardText Move(string projectId, string cardId, string columnId, int? position, int? expectedVersion, Agent actor) =>
 		Map(Translate(() => Store.MoveCard(projectId, cardId, columnId, position, expectedVersion, BoardScope.Actor(actor)), cardId));
@@ -262,7 +354,7 @@ sealed class BoardAccess(AgentManager manager) {
 		History = history?.Select(h => $"{BoardScope.When(h.Entry.At)} {h.Entry.Actor}: {h.Entry.Action} — {h.Entry.Summary}").ToList() ?? [],
 	};
 
-	static bool Met(string state) => string.Equals(state, BoardStates.Met, StringComparison.OrdinalIgnoreCase);
+	static bool Met(string state) => string.Equals((state ?? "").Trim(), BoardStates.Met, StringComparison.OrdinalIgnoreCase);
 	static string State(string state) => Met(state) ? BoardStates.Met : BoardStates.Pending;
 
 	static string Decision(DecisionItem decision) {
@@ -333,7 +425,7 @@ internal sealed class CardCreateTool(Func<AgentManager> manager) : ITool {
 		("title", Schema.Str("What the outcome is, in a sentence.")),
 		("column", Schema.Str("Starting column, by id or title. Null for the board's default.", nullable: true)),
 		("description", Schema.Str("Markdown context: why, scope, links. Null for none.", nullable: true)),
-		("acceptance", BoardScope.StringList("Acceptance criteria, one per item. Null for none.", "A criterion that can be checked.")));
+		("acceptance", BoardScope.AcceptanceList("Acceptance criteria, one per item, each a string or {\"text\": \"…\", \"state\": \"met\"}; new criteria start pending. Null for none.")));
 
 	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
 		var call = BoardScope.Open(manager, ctx, args);
@@ -341,7 +433,7 @@ internal sealed class CardCreateTool(Func<AgentManager> manager) : ITool {
 		if(title.Length == 0) throw new ToolException("A card needs a title.");
 		var column = args.OptString("column") is { Length: > 0 } c ? c.Trim() : null;
 		var columnId = column == null ? null : BoardScope.ColumnId(call.Store.Read(call.Project.Info.Id, true).Columns, column);
-		var card = call.Store.Create(call.Project.Info.Id, title, columnId, args.OptString("description"), BoardScope.Strings(args, "acceptance"), call.Agent);
+		var card = call.Store.Create(call.Project.Info.Id, title, columnId, args.OptString("description"), BoardScope.Acceptance(args, "acceptance"), call.Agent);
 		return Task.FromResult(new ToolOutput($"Created {card.Id} \"{BoardScope.OneLine(card.Title)}\"{(column is { Length: > 0 } ? $" in {column}" : "")}."));
 	}
 }
@@ -353,14 +445,17 @@ internal sealed class CardUpdateTool(Func<AgentManager> manager) : ITool {
 		"Change one card: title, description, spec, acceptance criteria, priority, labels, progress or column. The tool reads " +
 		"the card first and sends the card version it read, so a human or agent edit you never saw is reported as a conflict with " +
 		"the current version instead of being overwritten. Acceptance and labels replace the whole list: pass an empty list to clear " +
-		"one. Give at least one field.";
+		"one. A criterion you leave with the same text keeps its id and its met state, so mark one met by repeating it as " +
+		"{\"text\": \"…\", \"state\": \"met\"}. Give at least one field.";
 	public JsonObject Parameters => Schema.Object(
 		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
 		("cardId", Schema.Str("Card id, e.g. c-1a2b3c4d.")),
 		("title", Schema.Str("New title. Null to leave it.", nullable: true)),
 		("description", Schema.Str("New markdown description; empty clears it. Null to leave it.", nullable: true)),
 		("spec", Schema.Str("New markdown specification; empty clears it. Null to leave it.", nullable: true)),
-		("acceptance", BoardScope.StringList("Replacement acceptance criteria, one per item; an empty list clears them. Null to leave them.", "A criterion that can be checked.")),
+		("acceptance", BoardScope.AcceptanceList("Replacement acceptance criteria, one per item; an empty list clears them. Null to leave them. " +
+			"A criterion whose text is unchanged keeps its id and its met state; a new one starts pending. Give {\"text\": \"…\", \"state\": \"met\"} " +
+			"to record a criterion you have evidence for.")),
 		("priority", Schema.Int("Lower is more important. Null to leave it.", nullable: true)),
 		("labels", BoardScope.StringList("Replacement labels; an empty list clears them. Null to leave them.", "A label.")),
 		("progress", Schema.Str("Short markdown status: what is done and what is outstanding; empty clears it. Null to leave it.", nullable: true)),
@@ -370,7 +465,7 @@ internal sealed class CardUpdateTool(Func<AgentManager> manager) : ITool {
 		var title = args.OptString("title");
 		var description = args.OptString("description");
 		var spec = args.OptString("spec");
-		var acceptance = BoardScope.Strings(args, "acceptance");
+		var acceptance = BoardScope.Acceptance(args, "acceptance");
 		var priority = args.OptInt("priority");
 		var labels = BoardScope.Strings(args, "labels");
 		var progress = args.OptString("progress");

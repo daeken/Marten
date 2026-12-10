@@ -227,6 +227,101 @@ public class BoardToolTests : IAsyncLifetime {
 	}
 
 	[Fact]
+	public async Task AnUpdateKeepsTheAcceptanceStateAndIdsOfCriteriaItKeeps() {
+		var created = await Call(worker, "card_create", new { title = "Keeps state", acceptance = new[] { "boots", "tests pass", "docs" } });
+		Success(created);
+		var cardId = CardId(created.Text);
+		var projectId = ProjectId(worker);
+		var store = manager.Boards!;
+		var before = store.Card(projectId, cardId)!;
+		// A human closes two criteria in the UI.
+		store.PatchCard(projectId, cardId, new CardPatch {
+			Acceptance = Optional<List<AcceptanceItem>>.Of(before.Acceptance.Select(a => a.Text == "boots" ? a with { State = BoardStates.Met } : a).ToList()),
+		}, null, null, "Sera");
+		var closed = store.Card(projectId, cardId)!;
+
+		// The agent rewrites the list: same texts with different case and padding, one new criterion, one dropped, plus a title.
+		var updated = await Call(worker, "card_update", new { cardId, title = "Keeps state v2", acceptance = new[] { "Boots  ", "tests pass", "benchmarks" } });
+		Success(updated);
+
+		var after = store.Card(projectId, cardId)!;
+		Assert.Equal("Keeps state v2", after.Title);
+		Assert.Equal(["Boots", "tests pass", "benchmarks"], after.Acceptance.Select(a => a.Text));
+		var boots = after.Acceptance.Single(a => a.Text == "Boots");
+		var tests = after.Acceptance.Single(a => a.Text == "tests pass");
+		var benchmarks = after.Acceptance.Single(a => a.Text == "benchmarks");
+		Assert.Equal(closed.Acceptance.Single(a => a.Text == "boots").Id, boots.Id);
+		Assert.Equal(BoardStates.Met, boots.State);
+		Assert.Equal(closed.Acceptance.Single(a => a.Text == "tests pass").Id, tests.Id);
+		Assert.Equal(BoardStates.Pending, tests.State);
+		Assert.DoesNotContain(after.Acceptance, a => a.Text == "docs");
+		Assert.NotEqual(boots.Id, benchmarks.Id);
+		Assert.DoesNotContain(benchmarks.Id, new[] { boots.Id, tests.Id });
+		Assert.Equal(BoardStates.Pending, benchmarks.State);
+
+		var detail = await Call(worker, "board_read", new { cardId });
+		Success(detail);
+		Assert.Contains("1/3 met", detail.Text);
+	}
+
+	[Fact]
+	public async Task AnAgentCanMarkACriterionMetAndAStrangeStateStillReadsAsMet() {
+		var created = await Call(worker, "card_create", new { title = "Evidence", acceptance = new[] { "one", "two", "three" } });
+		Success(created);
+		var cardId = CardId(created.Text);
+		var projectId = ProjectId(worker);
+		var store = manager.Boards!;
+		var ids = store.Card(projectId, cardId)!.Acceptance.Select(a => a.Id).ToList();
+
+		var updated = await Call(worker, "card_update", new {
+			cardId, acceptance = new object[] { "one", new { text = "two", state = "met" }, new { text = "three", state = "done" } },
+		});
+		Success(updated);
+		var after = store.Card(projectId, cardId)!;
+		Assert.Equal(ids, after.Acceptance.Select(a => a.Id));
+		Assert.Equal([BoardStates.Pending, BoardStates.Met, BoardStates.Met], after.Acceptance.Select(a => a.State));
+
+		// A client that wrote the state with padding or odd case must not read as 0 met.
+		store.PatchCard(projectId, cardId, new CardPatch {
+			Acceptance = Optional<List<AcceptanceItem>>.Of([after.Acceptance[0] with { State = " MET " }, after.Acceptance[1], after.Acceptance[2]]),
+		}, null, null, "Sera");
+		var detail = await Call(worker, "board_read", new { cardId });
+		Success(detail);
+		Assert.Contains("3/3 met", detail.Text);
+		Assert.DoesNotContain("pending ", detail.Text);
+
+		// Taking a state back to pending is explicit, and a boolean says the same thing.
+		var reopened = await Call(worker, "card_update", new { cardId, acceptance = new object[] { new { text = "one", state = "pending" }, "two", "three" } });
+		Success(reopened);
+		Assert.Contains("2/3 met", (await Call(worker, "board_read", new { cardId })).Text);
+		var closed = await Call(worker, "card_update", new { cardId, acceptance = new object[] { new { text = "one", state = true }, "two", "three" } });
+		Success(closed);
+		Assert.Contains("3/3 met", (await Call(worker, "board_read", new { cardId })).Text);
+		Assert.Equal(ids, store.Card(projectId, cardId)!.Acceptance.Select(a => a.Id));
+	}
+
+	[Fact]
+	public async Task ABadAcceptanceStateIsAnErrorRatherThanSilentlyPending() {
+		var created = await Call(worker, "card_create", new { title = "Typo", acceptance = new[] { "one" } });
+		Success(created);
+		var cardId = CardId(created.Text);
+
+		var badState = await Call(worker, "card_update", new { cardId, acceptance = new object[] { new { text = "one", state = "maybe" } } });
+		Assert.True(badState.IsError);
+		Assert.Contains("Unknown acceptance state", badState.Text);
+		Assert.Contains("\"met\" or \"pending\"", badState.Text);
+
+		var noText = await Call(worker, "card_update", new { cardId, acceptance = new object[] { new { state = "met" } } });
+		Assert.True(noText.IsError);
+		Assert.Contains("needs text", noText.Text);
+
+		var notAnItem = await Call(worker, "card_update", new { cardId, acceptance = new object[] { 41 } });
+		Assert.True(notAnItem.IsError);
+		Assert.Contains("Each acceptance criterion", notAnItem.Text);
+		Assert.Contains("0/1 met", (await Call(worker, "board_read", new { cardId })).Text);
+	}
+
+	[Fact]
 	public async Task AnUpdateNeedsAFieldAndAnUnknownCardIsAnError() {
 		var nothing = await Call(worker, "card_update", new { cardId = "c-00000000" });
 		Assert.True(nothing.IsError);
@@ -243,6 +338,10 @@ public class BoardToolTests : IAsyncLifetime {
 		var badColumn = await Call(alpha, "card_create", new { title = "x", column = "Nowhere" });
 		Assert.True(badColumn.IsError);
 		Assert.Contains("No column Nowhere", badColumn.Text);
+
+		var badCreateState = await Call(worker, "card_create", new { title = "x", acceptance = new object[] { new { text = "one", state = "sometimes" } } });
+		Assert.True(badCreateState.IsError);
+		Assert.Contains("Unknown acceptance state", badCreateState.Text);
 
 		var fewOptions = await Call(worker, "card_decide", new { cardId = "c-00000000", question = "q", options = new[] { "only" } });
 		Assert.True(fewOptions.IsError);
