@@ -292,7 +292,7 @@ sealed class BoardAccess(AgentManager manager) {
 			var match = available.FirstOrDefault(e => Same(e.Text, item.Text));
 			if(match != null) available.Remove(match);
 			result.Add(new AcceptanceItem {
-				Id = match?.Id,
+				Id = match?.Id ?? "",
 				Text = item.Text,
 				State = item.Met switch {
 					true => BoardStates.Met,
