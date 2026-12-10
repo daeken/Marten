@@ -207,7 +207,8 @@ test('work items read by kind, detach with their target, and mechanical evidence
   let card = full({
     evidence: [
       { id: 'ev-1', kind: 'commit', target: 'abcdef1234567890', summary: 'first cut', at: '2026-12-06T09:00:00Z', by: 'task-1' },
-      { id: 'ev-2', kind: 'test', target: 'npm test', summary: 'board-ui task #4 passed', at: '2026-12-06T09:30:00Z', by: 'marten' },
+      { id: 'ev-2', kind: 'test', target: 'npm test', summary: 'board-ui task #4 passed', at: '2026-12-06T09:30:00Z', by: 'marten', automatic: true },
+      { id: 'ev-3', kind: 'test', target: 'npm test -- --grep mounts', summary: 'ran it by hand', at: '2026-12-06T09:45:00Z', by: 'Sera' },
     ],
     work: [
       { kind: 'task', target: '12', title: 'mount work', at: '2026-12-06T09:00:00Z' },
@@ -241,12 +242,14 @@ test('work items read by kind, detach with their target, and mechanical evidence
     ['Task 12', 'board-ui', 'abcdef1', 'PR #85', 'github.com/daeken/Marten/pull/85', 'Session ses-42']);
   assert.match(rows()[0].textContent, /mount work/);
 
-  // Only the mechanical kind carries the marker, and it says what it means.
-  const marked = [...main.querySelectorAll('.card-evidence li')].filter(li => li.querySelector('.tag.auto'));
+  // Only the item the server flagged carries the marker, and it says what it means.
+  const evidence = [...main.querySelectorAll('.card-evidence li')];
+  const marked = evidence.filter(li => li.querySelector('.tag.auto'));
   assert.equal(marked.length, 1);
   assert.match(marked[0].textContent, /test\s*automatic\s*npm test\s*board-ui task #4 passed/);
   assert.match(marked[0].querySelector('.tag.auto').getAttribute('title'), /completion check/);
-  assert.equal(main.querySelector('.card-evidence li').querySelector('.tag.auto'), null, 'a hand-added commit is not marked');
+  assert.equal(evidence[0].querySelector('.tag.auto'), null, 'a hand-added commit is not marked');
+  assert.equal(evidence[2].querySelector('.tag.auto'), null, 'a test-kind item added by hand is not marked either');
 
   // The kind selector drives the same attach form, and the agent datalist is still there.
   const select = main.querySelector('select[aria-label="Work kind"]');

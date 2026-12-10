@@ -36,10 +36,11 @@ test('a phase 1 work item still reads', () => {
   assert.equal(workTitle({ kind: 'task', target: '12', note: 'ignored' }), undefined, 'notes belong to the old shape');
 });
 
-test('only the mechanical kind of evidence is marked automatic', () => {
-  assert.equal(isAutomaticEvidence({ kind: 'test' }), true);
-  assert.equal(isAutomaticEvidence({ kind: ' Test ' }), true);
-  assert.equal(isAutomaticEvidence({ kind: 'commit' }), false);
+test('only the flag the server sets marks evidence automatic, whatever its kind', () => {
+  assert.equal(isAutomaticEvidence({ kind: 'test', automatic: true }), true);
+  assert.equal(isAutomaticEvidence({ kind: 'commit', automatic: true }), true, 'the kind is not the marker');
+  assert.equal(isAutomaticEvidence({ kind: 'test' }), false, 'hand-added test evidence is not mechanical');
+  assert.equal(isAutomaticEvidence({ kind: 'test', automatic: false }), false);
   assert.equal(isAutomaticEvidence({}), false);
   assert.match(AUTOMATIC_EVIDENCE_TITLE, /completion check/);
 });
