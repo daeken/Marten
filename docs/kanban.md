@@ -169,6 +169,28 @@ First-class project view beside conversations:
 Phase 1 ships no conversation UI: card conversations, the decision inbox and the cross-project
 overview are phase 2 and build on the same card records.
 
+## Phase 2c: the decision inbox
+
+An open decision is a question a person must answer, and it should find that person rather than wait
+inside a card nobody opened.
+
+- `GET /api/decisions` (operator or paired only) lists open decisions across every project, each as
+  `{projectId, projectName, projectLabels, cardId, cardTitle, columnId, decisionId, question, context,
+  options: [{label, description}], recommendation, blocking, at}`. Blocking decisions come first, then
+  the oldest. `?projectId=` narrows to one project and `?limit=` caps the list, newest-first selection
+  bounded to 200.
+- Answering is the existing card route,
+  `POST /api/projects/{projectId}/board/cards/{cardId}/decisions/{decisionId}/answer`, with `choice`
+  (0-based option index) and optional `text`. The answer is recorded on the card as before, and the
+  card's board version moves once.
+- One `{type:"decision-answered", projectId, cardId, decisionId}` event per answered decision, and the
+  project's orchestrator is woken with one queued message naming the card, the question and the chosen
+  label, so it can act without polling. Delivery is best effort and never fails the answer.
+- Answered decisions leave the inbox because they are no longer open; the card keeps the answer and
+  the history row. Nothing is ever deleted by the inbox.
+- The inbox grants nothing: its answers are ordinary card mutations, so authority is exactly that of
+  the card, and an inbox read never writes.
+
 ## Phase 2b: work association and mechanical evidence
 
 A card records the work that serves it, and the work reports back on its own.
