@@ -62,11 +62,12 @@ test('reads one card and its history page', async () => {
     assert.equal(path, '/api/projects/p-1/board/cards/c-1');
     assert.equal(options.cache, 'no-store');
   });
-  await call(json({ entries: [], hasOlder: false }), () => api.boardHistory('p-1', { card: 'c-1', limit: 50, before: '2026-12-06T10:00:00Z' }), ({ path }) => {
+  // The cursor is the integer seq the server pages on, not a timestamp.
+  await call(json({ entries: [], hasOlder: false }), () => api.boardHistory('p-1', { card: 'c-1', limit: 50, before: 42 }), ({ path }) => {
     const query = new URLSearchParams(path.split('?')[1]);
     assert.equal(query.get('card'), 'c-1');
     assert.equal(query.get('limit'), '50');
-    assert.equal(query.get('before'), '2026-12-06T10:00:00Z');
+    assert.equal(query.get('before'), '42');
   });
 });
 
@@ -117,6 +118,21 @@ test('manages columns, including a delete that needs a target', async () => {
     });
   }
   await call(json(board), () => api.deleteColumn('p-1', 'col-review'), (call0) => assert.equal(call0.options.body, undefined));
+
+  // A board that is showing archived cards asks every column mutation to keep them in the answer.
+  const archived = [
+    [() => api.createColumn('p-1', { title: 'Review', position: 3 }, true), 'POST', '/api/projects/p-1/board/columns?includeArchived=true', { title: 'Review', position: 3 }],
+    [() => api.updateColumn('p-1', 'col-review', { title: 'QA' }, true), 'PATCH', '/api/projects/p-1/board/columns/col-review?includeArchived=true', { title: 'QA' }],
+    [() => api.moveColumn('p-1', 'col-review', 1, true), 'POST', '/api/projects/p-1/board/columns/col-review/move?includeArchived=true', { position: 1 }],
+    [() => api.deleteColumn('p-1', 'col-review', 'col-done', true), 'DELETE', '/api/projects/p-1/board/columns/col-review?includeArchived=true', { targetColumnId: 'col-done' }],
+  ];
+  for (const [invoke, method, path, expected] of archived) {
+    await call(json(board), invoke, (call0) => {
+      assert.equal(call0.path, path);
+      assert.equal(call0.options.method, method);
+      assert.deepEqual(body(call0), expected);
+    });
+  }
 });
 
 test('surfaces a 409 as a typed conflict with the server problem', async () => {

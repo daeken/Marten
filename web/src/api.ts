@@ -475,14 +475,19 @@ export class Api {
   /** `choice` is the 0-based option index; the server records the option's label. */
   answerDecision = (projectId: string, cardId: string, decisionId: string, answer: { choice?: number | null; text?: string | null }) =>
     this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/decisions/${encodeURIComponent(decisionId)}/answer`, answer);
-  createColumn = (projectId: string, column: { title: string; role?: string | null; position?: number }) =>
-    this.call<BoardData>('POST', `${this.boardPath(projectId)}/columns`, column);
-  updateColumn = (projectId: string, columnId: string, patch: { title?: string; role?: string | null; position?: number }) =>
-    this.call<BoardData>('PATCH', `${this.boardPath(projectId)}/columns/${encodeURIComponent(columnId)}`, patch);
-  moveColumn = (projectId: string, columnId: string, position: number) =>
-    this.call<BoardData>('POST', `${this.boardPath(projectId)}/columns/${encodeURIComponent(columnId)}/move`, { position });
-  deleteColumn = (projectId: string, columnId: string, targetColumnId?: string) =>
-    this.call<BoardData>('DELETE', `${this.boardPath(projectId)}/columns/${encodeURIComponent(columnId)}`, targetColumnId ? { targetColumnId } : undefined);
+  /** A column mutation answers with the whole board, archived cards only when the caller asks for them. */
+  private boardColumnsPath = (projectId: string, includeArchived = false) =>
+    `${this.boardPath(projectId)}/columns${includeArchived ? '?includeArchived=true' : ''}`;
+  private boardColumnsOf = (projectId: string, columnId: string, includeArchived = false) =>
+    `${this.boardPath(projectId)}/columns/${encodeURIComponent(columnId)}${includeArchived ? '?includeArchived=true' : ''}`;
+  createColumn = (projectId: string, column: { title: string; role?: string | null; position?: number }, includeArchived = false) =>
+    this.call<BoardData>('POST', this.boardColumnsPath(projectId, includeArchived), column);
+  updateColumn = (projectId: string, columnId: string, patch: { title?: string; role?: string | null; position?: number }, includeArchived = false) =>
+    this.call<BoardData>('PATCH', this.boardColumnsOf(projectId, columnId, includeArchived), patch);
+  moveColumn = (projectId: string, columnId: string, position: number, includeArchived = false) =>
+    this.call<BoardData>('POST', `${this.boardPath(projectId)}/columns/${encodeURIComponent(columnId)}/move${includeArchived ? '?includeArchived=true' : ''}`, { position });
+  deleteColumn = (projectId: string, columnId: string, targetColumnId?: string, includeArchived = false) =>
+    this.call<BoardData>('DELETE', this.boardColumnsOf(projectId, columnId, includeArchived), targetColumnId ? { targetColumnId } : undefined);
 
   /** Subscribe to runtime events, reconnecting with backoff. Returns an unsubscribe function. */
   events(onEvent: (e: ServerEvent) => void, onConnect: () => void): () => void {
