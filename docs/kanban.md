@@ -86,7 +86,9 @@ from the default board read.
 - Every mutation runs under one per-project lock inside `BoardStore`; the version bumps once per
 accepted mutation.
 - `PATCH`/`move` accept an optional `expectedVersion`. When present and stale, the request fails
-with `409` and `{"error":"board-version","version":<current>}`. The same applies to `expectedCardUpdatedAt` on a single card PATCH, so an agent cannot silently overwrite a human edit it never saw.
+with `409` and `{"error":"board-version","version":<current>}`. A card PATCH also accepts
+`expectedUpdatedAt` (the card's `updatedAt` the client last read), so an agent cannot silently
+overwrite a human edit it never saw; it is refused the same way.
 - Read-modify-write is always: read the card or board, patch with the version you read.
 
 ## HTTP API
@@ -106,7 +108,7 @@ a stale expected version `409`, an unknown column or card reference `422`.
 | POST | `/cards/{cardId}/evidence` | `{kind, target, summary?}` | full card |
 | POST | `/cards/{cardId}/work` | `{agentId, task?, note?}` | full card |
 | POST | `/cards/{cardId}/decisions` | `{question, context?, options, recommendation?, blocking?}` | full card |
-| POST | `/cards/{cardId}/decisions/{decisionId}/answer` | `{choice?, text?}` | full card |
+| POST | `/cards/{cardId}/decisions/{decisionId}/answer` | `{choice?, text?}` — `choice` is the 0-based option index | full card |
 | GET | `/history` | `?card=&limit=&before=` | `{entries, hasOlder}` |
 | POST | `/columns` | `{title, role?, position?}` | full board |
 | PATCH | `/columns/{columnId}` | `{title?, role?, position?}` | full board |
