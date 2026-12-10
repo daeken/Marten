@@ -3,12 +3,14 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { DevicePairing } from './DevicePairing';
 import { JevSettings } from './JevSettings';
-import { AgentMessage, AgentSummary, Api, Backend, BackupStatus, Entry, NotebookCell, OutsideClient, McpServer, Project, ProjectMemory, Schedule, ScriptToolInfo, SeraMessage, ServerEvent, Status_, TaskItem, takeToken, TranscriptPage, transcriptPageSize } from './api';
+import { AgentMessage, AgentSummary, Api, Backend, BackupStatus, DecisionInboxItem, Entry, NotebookCell, OutsideClient, McpServer, Project, ProjectMemory, Schedule, ScriptToolInfo, SeraMessage, ServerEvent, Status_, TaskItem, takeToken, TranscriptPage, transcriptPageSize } from './api';
 import { ProcessPanels } from './ProcessPanels';
 import { ArtifactCards } from './ArtifactCards';
 import { Composer, ComposerDrafts } from './Composer';
 import { Board } from './Board';
 import { CardDetail } from './CardDetail';
+import { DecisionInbox } from './DecisionInbox';
+import { decisionCounts, withoutDecision } from './decisions';
 
 /** "board:<projectId>" or "card:<projectId>:<cardId>"; project ids never contain a colon. */
 function boardSelection(id: string | null): { projectId: string; cardId: string | null } | null {
@@ -43,6 +45,11 @@ function mergeEntries(a: Entry[], b: Entry[]): Entry[] {
 
 const isAgentId = (id: string) => !id.includes(':') && !['inbox', 'processes', 'messages', 'settings'].includes(id);
 
+/** "2 decisions · 1 blocking", so the count says what kind of waiting it is. */
+const decisionCountTitle = ({ open, blocking }: { open: number; blocking: number }) =>
+  `${open} open decision${open === 1 ? '' : 's'} waiting for you${blocking > 0 ? `, ${blocking} blocking` : ''}`;
+const decisionCountLabel = (open: number) => `${open} decision${open === 1 ? '' : 's'}`;
+
 type ModelCall = AgentSummary['modelCall'];
 const latestCall = (current: ModelCall, incoming: ModelCall): ModelCall =>
   current && (!incoming || current.id > incoming.id || (current.id === incoming.id && current.endedAt)) ? current : incoming;
@@ -74,6 +81,9 @@ export function App() {
   const [boardVersions, setBoardVersions] = useState<Record<string, number>>({});
   /** Newest conversation seq seen per card, so an open card pane catches up when its thread moves. */
   const [cardMessageSeqs, setCardMessageSeqs] = useState<Record<string, number>>({});
+  /** Open decisions across every project, as the server serves them: blocking first, then oldest. */
+  const [decisions, setDecisions] = useState<DecisionInboxItem[] | null>(null);
+  const [decisionsError, setDecisionsError] = useState<string | null>(null);
   const [drafts] = useState(() => new ComposerDrafts());
   /** Changes whenever a backend connects or disconnects, so the model list refetches. */
   const connected = status ? [status.auth.connected, ...status.backends.map(b => b.connected)].map(Number).join('') : '';
@@ -120,6 +130,31 @@ export function App() {
 
   useEffect(() => { refresh(); }, [refresh]);
   useEffect(() => { if (selected) loadTranscript(selected); }, [selected, loadTranscript]);
+
+  const decisionsRequest = useRef(0);
+  /** One read of the inbox; a slower earlier read never overwrites a newer one. */
+  const loadDecisions = useCallback(async () => {
+    if (!api) return;
+    const request = ++decisionsRequest.current;
+    try {
+      const list = await api.decisions();
+      if (request !== decisionsRequest.current) return;
+      setDecisions(list);
+      setDecisionsError(null);
+    } catch (e) {
+      if (request !== decisionsRequest.current) return;
+      setDecisionsError((e as Error).message);
+    }
+  }, [api]);
+  useEffect(() => { void loadDecisions(); }, [loadDecisions]);
+
+  /** Board events arrive in bursts; one read just after the batch keeps the count current without polling. */
+  const decisionsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queueDecisions = useCallback(() => {
+    if (decisionsTimer.current !== null) return;
+    decisionsTimer.current = setTimeout(() => { decisionsTimer.current = null; void loadDecisions(); }, 300);
+  }, [loadDecisions]);
+  useEffect(() => () => { if (decisionsTimer.current !== null) clearTimeout(decisionsTimer.current); }, []);
 
   useEffect(() => {
     if (!api) return;
@@ -174,9 +209,15 @@ export function App() {
           break;
         case 'board':
           setBoardVersions(v => (v[e.projectId] ?? 0) >= e.version ? v : { ...v, [e.projectId]: e.version });
+          // A card decision was asked, answered or withdrawn; one coalesced read keeps the count honest.
+          queueDecisions();
           break;
         case 'card-message':
           setCardMessageSeqs(v => trackCardMessageSeq(v, e));
+          break;
+        case 'decision-answered':
+          // The answered question is no longer open, so its row leaves without waiting for a refetch.
+          setDecisions(v => v && withoutDecision(v, e));
           break;
       }
     };
@@ -188,8 +229,9 @@ export function App() {
       setTick(t => t + 1);
       refresh();
       if (selectedRef.current) loadTranscript(selectedRef.current);
+      void loadDecisions();
     });
-  }, [api, refresh, loadTranscript]);
+  }, [api, refresh, loadTranscript, loadDecisions, queueDecisions]);
 
   if (!token || error === 'unauthorized')
     return <TokenGate expired={!!token} />;
@@ -205,7 +247,9 @@ export function App() {
   else if (selected === 'processes')
     main = <ProcessesView api={api} tick={tick} onSelect={setSelected} />;
   else if (selected === 'inbox')
-    main = <InboxView api={api} status={status} tick={tick + status.inbox * 1000 + status.openQuestions} onSelect={setSelected} />;
+    main = <InboxView api={api} status={status} tick={tick + status.inbox * 1000 + status.openQuestions} onSelect={setSelected}
+      decisions={decisions} decisionsError={decisionsError} onReloadDecisions={loadDecisions}
+      onAnswered={answered => setDecisions(current => current && withoutDecision(current, answered))} />;
   else if (selected === 'messages')
     main = <MessagesView api={api} status={status} tick={tick} onSelect={setSelected} />;
   else if (selected?.startsWith('memory:'))
@@ -225,6 +269,7 @@ export function App() {
     main = <div className="empty">Start a chat or a project to begin.</div>;
 
   const select = (id: string) => { setSelected(id); setNavOpen(false); };
+  const openDecisions = decisionCounts(decisions);
   const title = agent?.name ?? (selected === 'inbox' ? 'Inbox' : selected === 'messages' ? 'Messages' : selected === 'processes' ? 'Background processes'
     : selected?.startsWith('memory:') ? 'Memory' : boardSel ? (boardSel.cardId ? 'Card' : 'Board')
     : selected === 'new:project' ? 'New project' : 'Marten');
@@ -234,8 +279,9 @@ export function App() {
         <button className="small" onClick={() => setNavOpen(v => !v)} aria-label="Agents and settings">☰</button>
         <span className="mobile-title">{title}</span>
         {status.openQuestions > 0 && <button className="badge warn" onClick={() => select('inbox')} title="Questions waiting for you">? {status.openQuestions}</button>}
+        {openDecisions.open > 0 && <button className="badge" onClick={() => select('inbox')} title={decisionCountTitle(openDecisions)}>{decisionCountLabel(openDecisions.open)}</button>}
       </div>
-      <Sidebar api={api} status={status} selected={selected} onSelect={select} onChange={refresh} />
+      <Sidebar api={api} status={status} decisions={openDecisions} selected={selected} onSelect={select} onChange={refresh} />
       <main className="main">
         {main}
       </main>
@@ -282,8 +328,9 @@ function TokenGate({ expired }: { expired: boolean }) {
   );
 }
 
-function Sidebar({ api, status, selected, onSelect, onChange }: {
-  api: Api; status: Status_; selected: string | null; onSelect: (id: string) => void; onChange: () => void;
+function Sidebar({ api, status, decisions, selected, onSelect, onChange }: {
+  api: Api; status: Status_; decisions: { open: number; blocking: number }; selected: string | null;
+  onSelect: (id: string) => void; onChange: () => void;
 }) {
   const connect = async () => {
     const { url } = await api.login();
@@ -356,6 +403,7 @@ function Sidebar({ api, status, selected, onSelect, onChange }: {
           {status.openQuestions > 0
             ? <span className="badge warn" title="Questions waiting for you">? {status.openQuestions}</span>
             : status.inbox > 0 && <span className="badge">{status.inbox}</span>}
+          {decisions.open > 0 && <span className="badge decisions" title={decisionCountTitle(decisions)}>{decisionCountLabel(decisions.open)}</span>}
         </button>
         <button className={`agent inbox ${selected === 'messages' ? 'active' : ''}`} onClick={() => onSelect('messages')}>
           <span className="name">Messages</span>
@@ -1135,14 +1183,23 @@ function MessagesView({ api, status, tick, onSelect }: { api: Api; status: Statu
   );
 }
 
-function InboxView({ api, status, tick, onSelect }: { api: Api; status: Status_; tick: number; onSelect: (id: string) => void }) {
+function InboxView({ api, status, tick, decisions, decisionsError, onReloadDecisions, onAnswered, onSelect }: {
+  api: Api; status: Status_; tick: number;
+  decisions: DecisionInboxItem[] | null; decisionsError?: string | null; onReloadDecisions?: () => void;
+  onAnswered: (answered: DecisionInboxItem) => void; onSelect: (id: string) => void;
+}) {
   const [messages, setMessages] = useState<SeraMessage[]>([]);
   useEffect(() => { api.inbox().then(setMessages).catch(() => setMessages([])); }, [api, tick]);
   return (
     <div className="page">
       <div className="doc">
         <h2>Inbox</h2>
-        {messages.length === 0 && <div className="muted">Nothing from your agents yet. Orchestrators write here when they need you.</div>}
+        <DecisionInbox api={api} items={decisions} error={decisionsError} onAnswered={onAnswered} onReload={onReloadDecisions}
+          onOpenCard={(projectId, cardId) => onSelect(`card:${projectId}:${cardId}`)} />
+        {decisions?.length === 0 && messages.length === 0 && <div className="muted">Nothing is waiting on you.</div>}
+        {messages.length > 0 && <h3>From your agents</h3>}
+        {messages.length === 0 && (decisions?.length ?? 0) > 0 &&
+          <div className="muted small">Nothing from your agents. Orchestrators write here when they need you.</div>}
         {messages.map(m => {
           const project = status.projects.find(p => p.id === m.projectId);
           return (
