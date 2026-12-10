@@ -64,10 +64,9 @@ export function workLabel(item: WorkLike, nameOf: (id: string) => string = id =>
 }
 
 /**
- * Evidence Marten appends by itself when a task's completion check passed. The contract makes that
- * `kind: "test"` with no separate flag, so the kind is what marks an item as automatic.
+ * Evidence Marten appends by itself when a task's completion check passed. Only the task-completion
+ * hook sets `automatic`, so hand-added evidence of any kind, including `test`, stays ordinary.
  */
-export const isAutomaticEvidence = (evidence: { kind?: string | null }) =>
-  (evidence.kind ?? '').trim().toLowerCase() === 'test';
+export const isAutomaticEvidence = (evidence: { automatic?: boolean | null }) => evidence.automatic === true;
 
 export const AUTOMATIC_EVIDENCE_TITLE = 'Added by Marten when a task\'s completion check passed';

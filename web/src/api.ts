@@ -233,7 +233,7 @@ export interface BoardData { version: number; columns: BoardColumn[]; cards: Boa
 export interface BoardAcceptance { id: string; text: string; state: string }
 export interface BoardLink { kind: string; target: string; title?: string | null }
 export interface BoardDependency { cardId: string; kind?: string }
-export interface BoardEvidence { id?: string; kind: string; target: string; summary?: string | null; at?: string; by?: string }
+export interface BoardEvidence { id?: string; kind: string; target: string; summary?: string | null; at?: string; by?: string; automatic?: boolean }
 export interface BoardDecisionOption { label: string; description?: string }
 export interface BoardDecision {
   id: string; question: string; context?: string | null; options?: BoardDecisionOption[];
