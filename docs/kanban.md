@@ -1,0 +1,184 @@
+# Kanban-driven development
+
+Status: phase 1 design, 2026-12-06. Implementation contract for the board, its API, its agent
+tools and the web UI. SPEC.md carries the durable rules; this file carries the wire shapes and
+file layout the three workstreams code against.
+
+## What a board is
+
+One board per project, stored beside the project in `~/.marten/projects/<projectId>/board/`.
+Columns are freeform and ordered. Cards are human-level intentions; they are not work orders and
+they do not own agents. A card may be associated with many agent tasks and a task may serve many
+cards. Nothing about a column's name changes execution behaviour: moving a card never starts,
+stops or cancels an agent.
+
+Execution state shown in the UI is *derived* from Marten's existing agent and task state. The board
+never stores a second, independently mutable copy of "is an agent running".
+
+## Files
+
+```
+board/board.json          columns, cards, schema version, monotonic version
+board/history.jsonl       append-only activity log, one JSON object per line
+```
+
+`board.json` is written only through `BoardStore` with an atomic replace. `history.jsonl` is
+append-only and never rewritten; readers tolerate a truncated final line.
+
+### board.json
+
+```jsonc
+{
+  "version": 12,                       // monotonic, bumped by every accepted mutation
+  "columns": [                         // ordered: array order is display order
+    { "id": "col-backlog", "title": "Backlog", "role": "backlog" },   // role optional, free text
+    { "id": "col-pending", "title": "Pending", "role": "pending" }
+  ],
+  "cards": [                           // unordered in the file; order is (columnId, position)
+    {
+      "id": "c-1a2b3c4d",
+      "columnId": "col-backlog",
+      "position": 1024,
+      "title": "Add XFS support",
+      "description": "markdown",
+      "spec": "markdown",
+      "acceptance": [ { "id": "ac-1", "text": "mkfs.xfs image mounts", "state": "pending" } ],
+      "priority": 2,                    // lower is more important; null when unset
+      "labels": ["kernel", "fs"],
+      "links": [ { "kind": "url", "target": "https://…", "title": "design note" } ],
+      "dependencies": [ { "cardId": "c-9f8e7d6c", "kind": "blocks" } ],
+      "parentId": null,
+      "progress": "AArch64 boots; userspace ELF loading outstanding.",
+      "evidence": [ { "id": "ev-1", "kind": "commit", "target": "abc1234", "summary": "…", "at": "…", "by": "agent id" } ],
+      "decisions": [ { "id": "d-1", "question": "…", "context": "…", "options": [ {"label":"…","description":"…"} ],
+                        "recommendation": "…", "blocking": true, "state": "open", "answer": null, "at": "…" } ],
+      "work": [ { "agentId": "…", "task": "…", "note": "…", "at": "…" } ],
+      "budget": { "maxUsd": 12.5 },     // optional, advisory
+      "archived": false,
+      "createdAt": "…", "createdBy": "…", "updatedAt": "…", "updatedBy": "…"
+    }
+  ]
+}
+```
+
+Rules:
+
+- `id` values are server-generated and stable: `c-` plus eight hex characters for cards, `col-` plus
+a short slug for default columns and `col-` plus eight hex characters for new ones. Ids are never
+reused.
+- `position` is a sparse integer (steps of 1024) so a single move rewrites one card. The store
+renumbers when a column's positions collide or exceed the sparse window.
+- Unknown JSON properties on read are ignored; `null` clears an optional field on patch.
+- A new board materialises the five default columns (Backlog, Pending, In Progress, Blocked,
+Completed). Deleting a column requires a target column when it still holds cards; it never deletes
+cards.
+- Archive, never delete: archived cards stay in `board.json` with `archived: true` and are excluded
+from the default board read.
+
+### history.jsonl
+
+```jsonc
+{ "at": "2026-12-06T…Z", "actor": "Orchestrator (orch-…) or Sera", "action": "card.create|card.update|card.move|card.archive|card.restore|column.create|column.update|column.move|column.delete|decision.ask|decision.answer|evidence.add|work.attach", "cardId": "c-…", "summary": "human sentence", "reason": "optional", "version": 13 }
+```
+
+## Concurrency
+
+- Every mutation runs under one per-project lock inside `BoardStore`; the version bumps once per
+accepted mutation.
+- `PATCH`/`move` accept an optional `expectedVersion`. When present and stale, the request fails
+with `409` and `{"error":"board-version","version":<current>}`. The same applies to `expectedCardUpdatedAt` on a single card PATCH, so an agent cannot silently overwrite a human edit it never saw.
+- Read-modify-write is always: read the card or board, patch with the version you read.
+
+## HTTP API
+
+All routes are under `/api/projects/{projectId}/board`, operator/paired authority only
+(`.AllowPaired()`), `Cache-Control: no-store`. A missing project is `404`, a malformed body `400`,
+a stale expected version `409`, an unknown column or card reference `422`.
+
+| Method | Path | Body | Result |
+| --- | --- | --- | --- |
+| GET | `` | `?includeArchived=true&column=&label=` | `{version, columns, cards}` (summaries) |
+| GET | `/cards/{cardId}` | | full card + `history` (last 50 entries for that card) |
+| POST | `/cards` | `{title, columnId?, description?, spec?, acceptance?, priority?, labels?, links?, parentId?}` | `201` full card |
+| PATCH | `/cards/{cardId}` | any mutable card field + optional `expectedVersion`/`expectedUpdatedAt` | full card |
+| POST | `/cards/{cardId}/move` | `{columnId, position?, before?, after?}` | full card |
+| POST | `/cards/{cardId}/archive` | `{archived: true}` | full card |
+| POST | `/cards/{cardId}/evidence` | `{kind, target, summary?}` | full card |
+| POST | `/cards/{cardId}/work` | `{agentId, task?, note?}` | full card |
+| POST | `/cards/{cardId}/decisions` | `{question, context?, options, recommendation?, blocking?}` | full card |
+| POST | `/cards/{cardId}/decisions/{decisionId}/answer` | `{choice?, text?}` | full card |
+| GET | `/history` | `?card=&limit=&before=` | `{entries, hasOlder}` |
+| POST | `/columns` | `{title, role?, position?}` | full board |
+| PATCH | `/columns/{columnId}` | `{title?, role?, position?}` | full board |
+| POST | `/columns/{columnId}/move` | `{position}` | full board |
+| DELETE | `/columns/{columnId}` | `{targetColumnId?}` | full board |
+
+A card summary is the card without `description`, `spec`, `evidence`, `decisions`, `work` and
+`links`: `{id, columnId, position, title, priority, labels, acceptance: {total, met}, archived,
+updatedAt, progress, blockingDecisions, dependencies: string[], parentId}`. The UI fetches one card
+for detail; agents read focused subsets through tools rather than loading the whole board.
+
+Every accepted mutation broadcasts one event through the existing hub:
+`{type:"board", projectId, version}`. The UI refreshes the open board on that event; no transcript
+traffic is created.
+
+## Agent tools
+
+New tools live in `src/Marten/Tools/BoardTools.cs` and are available to every agent, scoped by the
+agent's own project (`ProjectId == null` means no board access). They never widen authority: board
+access does not grant spawning, messaging, spending or repository rights.
+
+| Tool | Arguments | Notes |
+| --- | --- | --- |
+| `board_read` | `project?`, `column?`, `label?`, `cardId?`, `includeArchived?`, `limit?` | Card summaries plus column list; one full card when `cardId` is given. Default limit 50, max 200. |
+| `card_create` | `project?`, `title`, `column?`, `description?`, `acceptance?` | Returns the new card. |
+| `card_update` | `project?`, `cardId`, any of `title`, `description`, `spec`, `acceptance`, `priority`, `labels`, `progress`, `column?` | Requires `expectedVersion`-free semantics: the tool reads current state first and sends the version it read. |
+| `card_move` | `project?`, `cardId`, `column`, `position?` | |
+| `card_archive` | `project?`, `cardId`, `archived?` | |
+| `card_evidence` | `project?`, `cardId`, `kind`, `target`, `summary?` | |
+| `card_decide` | `project?`, `cardId`, `question`, `options`, `recommendation?`, `blocking?` | Opens a decision. |
+
+`project` defaults to the caller's project and crossing into another project is refused, not
+silently allowed. Tools return compact text plus the card id; the model never gets the whole board
+unless it asks for it.
+
+Orchestrator prompt: a board exists per project; treat it as the project's authoritative statement
+of intent and priorities. Keep routine implementation in tasks and only put human-level outcomes
+on the board.
+
+## Web UI
+
+First-class project view beside conversations:
+
+- **Board**: horizontally scrolling columns, inline column and card creation, drag-and-drop
+  movement between and within columns (optimistic, reconciled by version), compact cards showing
+  priority, labels, acceptance progress, blocking decisions and dependency markers. Search box and
+  a per-column "add card" affordance. Archived cards hidden by default behind a toggle.
+- **Card detail**: a side panel (desktop) or full screen (phone) with specification, acceptance
+  criteria, progress, evidence, decisions, associated work and card history. Markdown rendering
+  reuses `react-markdown`. Editing title, description, spec, progress, labels and acceptance
+  criteria writes back to the API; a conflict surfaces the server's newer version instead of
+  overwriting it.
+- Empty board is a valid state and must look intentional: the five default columns and an
+  invitation to add the first card.
+
+No conversation UI in phase 1: card conversations, the decision inbox and the cross-project
+overview are phase 2 and will build on the same card records.
+
+## Phase plan
+
+1. **Phase 1 (now):** store, API, tools, board and card detail UI, activity history, tests.
+2. **Phase 2:** card conversations with the orchestrator, structured decision requests in the
+   inbox, explicit start/pause/resume, task and session association shown in the card, evidence
+   from test runs attached mechanically, completion rules (autonomous by default, optional human
+   acceptance).
+3. **Phase 3:** cross-project decision inbox and overview, cost attribution per card, configurable
+   workflow automation, event-driven orchestration that replaces polling.
+
+## Non-goals
+
+- Reimplementing Jira/Trello: no boards per team, no custom fields engine, no permissions model
+  beyond Marten's existing operator/agent authority, no card types.
+- Changing how agents are spawned, messaged or scheduled from board state. Automation that does
+  this, if ever added, must be explicit configuration on the board, not inferred from column names.
+- Storing conversation transcripts inside `board.json`; conversations belong to agents.
