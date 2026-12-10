@@ -89,7 +89,9 @@ test('moves, archives and records card activity on the documented routes', async
     [() => api.moveCard('p-1', 'c-1', { columnId: 'col-pending', position: 1536 }), 'POST', '/api/projects/p-1/board/cards/c-1/move', { columnId: 'col-pending', position: 1536 }],
     [() => api.archiveCard('p-1', 'c-1', true), 'POST', '/api/projects/p-1/board/cards/c-1/archive', { archived: true }],
     [() => api.addEvidence('p-1', 'c-1', { kind: 'commit', target: 'abc1234' }), 'POST', '/api/projects/p-1/board/cards/c-1/evidence', { kind: 'commit', target: 'abc1234' }],
-    [() => api.attachWork('p-1', 'c-1', { agentId: 'a-1', task: '#3' }), 'POST', '/api/projects/p-1/board/cards/c-1/work', { agentId: 'a-1', task: '#3' }],
+    [() => api.attachWork('p-1', 'c-1', { kind: 'task', target: '12', title: 'mount work' }), 'POST', '/api/projects/p-1/board/cards/c-1/work', { kind: 'task', target: '12', title: 'mount work' }],
+    // One route, one flag: detaching sends the item's kind and target back with `detach`.
+    [() => api.detachWork('p-1', 'c-1', { kind: 'commit', target: 'abc1234' }), 'POST', '/api/projects/p-1/board/cards/c-1/work', { kind: 'commit', target: 'abc1234', detach: true }],
     [() => api.askDecision('p-1', 'c-1', { question: 'Which?', options: [{ label: 'A', description: 'first' }], blocking: true }), 'POST', '/api/projects/p-1/board/cards/c-1/decisions', { question: 'Which?', options: [{ label: 'A', description: 'first' }], blocking: true }],
     [() => api.answerDecision('p-1', 'c-1', 'd-1', { choice: 0, text: 'because' }), 'POST', '/api/projects/p-1/board/cards/c-1/decisions/d-1/answer', { choice: 0, text: 'because' }],
   ];
