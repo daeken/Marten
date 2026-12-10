@@ -16,6 +16,13 @@ test('each work kind reads the way a person would say it', () => {
   assert.equal(workLabel({ kind: 'task' }, name), 'Task');
 });
 
+test('a task work item carries the title the board resolved', () => {
+  assert.equal(workTitle({ kind: 'task', target: '12', taskTitle: 'Resolve work titles' }), 'Resolve work titles');
+  assert.equal(workTitle({ kind: 'task', target: '12' }), undefined, 'a task that is gone leaves no title');
+  assert.equal(workTitle({ kind: 'task', target: '12', title: 'attached by hand', taskTitle: 'live' }), 'attached by hand',
+    'a hand-written title still wins');
+});
+
 test('commit shas are shortened to the seven git prints, and only those', () => {
   assert.equal(shortSha('abcdef1234567890abcdef'), 'abcdef1');
   assert.equal(shortSha('  abc12  '), 'abc12');
