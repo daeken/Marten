@@ -185,6 +185,11 @@ public sealed record WorkItem {
 	/// <summary>The work itself: a task number, session or agent id, commit sha, pull request number or URL.</summary>
 	public string? Target { get; init; }
 	public string? Title { get; init; }
+	/// <summary>
+	/// The title of the task this item names, filled in by the board when it serves the card and never stored, so an
+	/// item naming an unknown agent or a deleted task simply has none.
+	/// </summary>
+	public string? TaskTitle { get; init; }
 	public DateTimeOffset At { get; init; }
 }
 
@@ -216,12 +221,17 @@ public static class BoardWorkKinds {
 		string.Equals((item.Target ?? "").Trim(), target, StringComparison.OrdinalIgnoreCase);
 
 	/// <summary>Whether the item names this agent's task, in either the card_work or the phase-1 shape.</summary>
-	public static bool NamesTask(WorkItem item, string agentId, int taskId) {
-		if(!string.Equals(item.AgentId, agentId, StringComparison.Ordinal) ||
-			item.Kind is { Length: > 0 } kind && !string.Equals(kind, Task, StringComparison.OrdinalIgnoreCase))
-			return false;
-		var named = (item.Kind == null ? item.Task : item.Target)?.Trim();
-		return named == taskId.ToString(CultureInfo.InvariantCulture);
+	public static bool NamesTask(WorkItem item, string agentId, int taskId) =>
+		string.Equals(item.AgentId, agentId, StringComparison.Ordinal) && NamedTask(item) == taskId;
+
+	/// <summary>
+	/// The task number an item names, in either the card_work or the phase-1 shape; null when it names none. A stored
+	/// target is already the bare number, but a hand-written board may carry a leading #, so that is tolerated.
+	/// </summary>
+	public static int? NamedTask(WorkItem item) {
+		if(item.Kind is { Length: > 0 } kind && !string.Equals(kind, Task, StringComparison.OrdinalIgnoreCase)) return null;
+		var named = (item.Kind == null ? item.Task : item.Target ?? item.Task)?.Trim().TrimStart('#');
+		return int.TryParse(named, NumberStyles.None, CultureInfo.InvariantCulture, out var taskId) ? taskId : null;
 	}
 }
 
