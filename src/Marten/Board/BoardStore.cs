@@ -318,7 +318,8 @@ public sealed class BoardStore(Func<AgentManager> manager) {
 		return new Applied<BoardSnapshot>(board with { Columns = columns }, history, board);
 	});
 
-	public BoardSnapshot PatchColumn(string projectId, string columnId, ColumnPatch patch, string actor) => Mutate(projectId, board => {
+	public BoardSnapshot PatchColumn(string projectId, string columnId, ColumnPatch patch, string actor, int? expectedVersion = null) => Mutate(projectId, board => {
+		CheckVersion(board, expectedVersion);
 		var index = board.Columns.FindIndex(c => c.Id == columnId);
 		if(index < 0) throw new BoardNotFoundException($"Unknown column {columnId}.");
 		var column = board.Columns[index];
@@ -352,7 +353,8 @@ public sealed class BoardStore(Func<AgentManager> manager) {
 		return new Applied<BoardSnapshot>(board with { Columns = columns }, history, board);
 	});
 
-	public BoardSnapshot MoveColumn(string projectId, string columnId, int position, string actor) => Mutate(projectId, board => {
+	public BoardSnapshot MoveColumn(string projectId, string columnId, int position, string actor, int? expectedVersion = null) => Mutate(projectId, board => {
+		CheckVersion(board, expectedVersion);
 		var index = board.Columns.FindIndex(c => c.Id == columnId);
 		if(index < 0) throw new BoardNotFoundException($"Unknown column {columnId}.");
 		var columns = board.Columns.ToList();
@@ -369,7 +371,8 @@ public sealed class BoardStore(Func<AgentManager> manager) {
 		return new Applied<BoardSnapshot>(board with { Columns = columns }, history, board);
 	});
 
-	public BoardSnapshot DeleteColumn(string projectId, string columnId, string? targetColumnId, string actor) => Mutate(projectId, board => {
+	public BoardSnapshot DeleteColumn(string projectId, string columnId, string? targetColumnId, string actor, int? expectedVersion = null) => Mutate(projectId, board => {
+		CheckVersion(board, expectedVersion);
 		var index = board.Columns.FindIndex(c => c.Id == columnId);
 		if(index < 0) throw new BoardNotFoundException($"Unknown column {columnId}.");
 		if(board.Columns.Count == 1) throw new BoardRequestException("A board keeps at least one column.");
@@ -384,14 +387,16 @@ public sealed class BoardStore(Func<AgentManager> manager) {
 		}
 		var moved = new List<BoardCard>();
 		if(target != null) {
-			var existing = board.Cards.Where(c => c.ColumnId == target.Id).ToList();
-			var position = AppendPosition(existing);
+			// Appending through Place keeps the target column's positions distinct and inside the window,
+			// even when its last card sits at the top of the sparse range.
+			moved = board.Cards.Where(c => c.ColumnId == target.Id)
+				.OrderBy(c => c.Position).ThenBy(c => c.Id, StringComparer.Ordinal).ToList();
 			foreach(var card in held) {
-				moved.Add(card with { ColumnId = target.Id, Position = position });
-				position += BoardDefaults.PositionStep;
+				moved.Add(card with { ColumnId = target.Id });
+				Place(moved, moved.Count - 1, null);
 			}
 		}
-		var cards = board.Cards.Where(c => c.ColumnId != column.Id).Concat(moved).ToList();
+		var cards = board.Cards.Where(c => c.ColumnId != column.Id && c.ColumnId != target?.Id).Concat(moved).ToList();
 		var columns = board.Columns.Where(c => c.Id != column.Id).ToList();
 		var now = DateTimeOffset.UtcNow;
 		var history = new BoardHistoryEntry {
@@ -567,12 +572,6 @@ public sealed class BoardStore(Func<AgentManager> manager) {
 			result.Add(dependency with { CardId = id, Kind = Clean(dependency.Kind) ?? "blocks" });
 		}
 		return result;
-	}
-
-	static int AppendPosition(IEnumerable<BoardCard> cards) {
-		var last = cards.Select(c => c.Position).DefaultIfEmpty(0).Max();
-		return last is < 1 or > BoardDefaults.MaxPosition - BoardDefaults.PositionStep
-			? BoardDefaults.PositionStep : last + BoardDefaults.PositionStep;
 	}
 
 	static int IndexFor(List<BoardCard> ordered, int requested) {

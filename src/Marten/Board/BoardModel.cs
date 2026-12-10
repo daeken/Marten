@@ -98,19 +98,24 @@ public sealed class AcceptanceItemConverter : JsonConverter<AcceptanceItem> {
 	public override AcceptanceItem Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) {
 		if(reader.TokenType == JsonTokenType.String) return new AcceptanceItem { Text = reader.GetString() ?? "" };
 		if(reader.TokenType != JsonTokenType.StartObject) throw new JsonException("An acceptance criterion must be a string or an object.");
-		string? id = null, text = null, state = null;
-		while(reader.Read() && reader.TokenType != JsonTokenType.EndObject) {
-			var name = reader.GetString()?.ToLowerInvariant();
-			if(name is not ("id" or "text" or "state")) { reader.Skip(); continue; }
-			if(!reader.Read()) throw new JsonException("An acceptance criterion ended unexpectedly.");
-			var value = reader.TokenType == JsonTokenType.Null ? null : reader.GetString();
-			switch(name) {
-				case "id": id = value; break;
-				case "text": text = value; break;
-				default: state = value; break;
-			}
+		// JsonDocument keeps every wrong token kind a JsonException, which the request binder turns into 400.
+		using var document = JsonDocument.ParseValue(ref reader);
+		return new AcceptanceItem {
+			Id = Field(document.RootElement, "id") ?? "",
+			Text = Field(document.RootElement, "text") ?? "",
+			State = Field(document.RootElement, "state") ?? "",
+		};
+
+		static string? Field(JsonElement root, string name) {
+			foreach(var property in root.EnumerateObject())
+				if(string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
+					return property.Value.ValueKind switch {
+						JsonValueKind.String => property.Value.GetString(),
+						JsonValueKind.Null or JsonValueKind.Undefined => null,
+						_ => throw new JsonException($"An acceptance criterion's \"{name}\" must be a string."),
+					};
+			return null;
 		}
-		return new AcceptanceItem { Id = id ?? "", Text = text ?? "", State = state ?? "" };
 	}
 
 	public override void Write(Utf8JsonWriter writer, AcceptanceItem value, JsonSerializerOptions options) {
@@ -300,8 +305,10 @@ public sealed record ColumnPatch {
 
 public sealed record ColumnMove {
 	public int? Position { get; init; }
+	public int? ExpectedVersion { get; init; }
 }
 
 public sealed record ColumnDelete {
 	public string? TargetColumnId { get; init; }
+	public int? ExpectedVersion { get; init; }
 }

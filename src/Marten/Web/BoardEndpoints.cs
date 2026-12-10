@@ -97,66 +97,82 @@ internal static class BoardEndpoints {
 			return Results.Ok(new { entries = page.Entries.Select(HistoryItem).ToList(), page.HasOlder });
 		})).AllowPaired();
 
-		routes.MapPost("/columns", (string projectId, ColumnCreate create) => Run(() => {
+		routes.MapPost("/columns", (string projectId, ColumnCreate create, bool? includeArchived) => Run(() => {
 			var store = Store(manager);
 			var board = store.AddColumn(projectId, create, Actor);
 			Publish(manager, store, projectId);
-			return Results.Ok(BoardPayload(board));
+			return Results.Ok(BoardPayload(board, includeArchived: includeArchived ?? false));
 		})).AllowPaired();
 
-		routes.MapPatch("/columns/{columnId}", (string projectId, string columnId, JsonObject body) => Run(() => {
+		routes.MapPatch("/columns/{columnId}", (string projectId, string columnId, JsonObject body, bool? includeArchived) => Run(() => {
 			var store = Store(manager);
 			var before = store.Version(projectId);
-			var board = store.PatchColumn(projectId, columnId, ParseColumnPatch(body), Actor);
+			var board = store.PatchColumn(projectId, columnId, ParseColumnPatch(body), Actor, ExpectedVersion(body));
 			PublishIfChanged(manager, store, projectId, before);
-			return Results.Ok(BoardPayload(board));
+			return Results.Ok(BoardPayload(board, includeArchived: includeArchived ?? false));
 		})).AllowPaired();
 
-		routes.MapPost("/columns/{columnId}/move", (string projectId, string columnId, ColumnMove move) => Run(() => {
+		routes.MapPost("/columns/{columnId}/move", (string projectId, string columnId, ColumnMove move, bool? includeArchived) => Run(() => {
 			if(move.Position is not int position) throw new BoardRequestException("A column move needs a position.");
 			var store = Store(manager);
 			var before = store.Version(projectId);
-			var board = store.MoveColumn(projectId, columnId, position, Actor);
+			var board = store.MoveColumn(projectId, columnId, position, Actor, move.ExpectedVersion);
 			PublishIfChanged(manager, store, projectId, before);
-			return Results.Ok(BoardPayload(board));
+			return Results.Ok(BoardPayload(board, includeArchived: includeArchived ?? false));
 		})).AllowPaired();
 
-		// DELETE does not infer a body parameter, so the optional body is bound explicitly.
-		routes.MapDelete("/columns/{columnId}", async (HttpContext ctx, string projectId, string columnId) => {
+		// DELETE does not infer a body parameter, so the optional body is read inside the guarded path.
+		routes.MapDelete("/columns/{columnId}", (HttpContext ctx, string projectId, string columnId, bool? includeArchived) => Run(async () => {
 			var body = await ReadOptional<ColumnDelete>(ctx);
-			return Run(() => {
-				var store = Store(manager);
-				var board = store.DeleteColumn(projectId, columnId, body?.TargetColumnId, Actor);
-				Publish(manager, store, projectId);
-				return Results.Ok(BoardPayload(board));
-			});
-		}).AllowPaired();
+			var store = Store(manager);
+			var board = store.DeleteColumn(projectId, columnId, body?.TargetColumnId, Actor, body?.ExpectedVersion);
+			Publish(manager, store, projectId);
+			return Results.Ok(BoardPayload(board, includeArchived: includeArchived ?? false));
+		})).AllowPaired();
 	}
 
 	// ---- Helpers ----
 
 	/// <summary>A DELETE may carry a small JSON body; an empty body means the defaults.</summary>
 	static async Task<T?> ReadOptional<T>(HttpContext ctx) where T : class {
-		if(ctx.Request.ContentLength > 64 * 1024) throw new BoardRequestException("The body is too large for this route.");
-		using var reader = new StreamReader(ctx.Request.Body, System.Text.Encoding.UTF8);
-		var text = await reader.ReadToEndAsync(ctx.RequestAborted);
+		// The cap applies to the bytes actually read, so a chunked body without a length cannot slip past.
+		var buffer = new byte[BodyLimit + 1];
+		var total = 0;
+		while(total < buffer.Length) {
+			var read = await ctx.Request.Body.ReadAsync(buffer.AsMemory(total), ctx.RequestAborted);
+			if(read <= 0) break;
+			total += read;
+		}
+		if(total > BodyLimit) throw new BoardRequestException("The body is too large for this route.");
+		var text = System.Text.Encoding.UTF8.GetString(buffer, 0, total);
 		if(string.IsNullOrWhiteSpace(text)) return null;
 		try { return JsonSerializer.Deserialize<T>(text, JsonIO.Options); }
 		catch(JsonException) { throw new BoardRequestException("The body is not valid JSON for this route."); }
 	}
+
+	const int BodyLimit = 64 * 1024;
 
 	static BoardStore Store(AgentManager manager) =>
 		manager.Boards ?? throw new InvalidOperationException("The board store is not configured.");
 
 	static IResult Run(Func<IResult> action) {
 		try { return action(); }
-		catch(BoardNotFoundException e) { return Results.Problem(e.Message, statusCode: StatusCodes.Status404NotFound); }
-		catch(BoardReferenceException e) { return Results.Problem(e.Message, statusCode: StatusCodes.Status422UnprocessableEntity); }
-		catch(BoardRequestException e) { return Results.Problem(e.Message, statusCode: StatusCodes.Status400BadRequest); }
-		catch(BoardVersionConflict e) {
-			return Results.Json(new { error = "board-version", version = e.Version }, statusCode: StatusCodes.Status409Conflict);
-		}
+		catch(BoardException e) when(e is not BoardStorageException) { return Fail(e); }
 	}
+
+	/// <summary>The same guards for handlers that read the request body, where the read itself can fail.</summary>
+	static async Task<IResult> Run(Func<Task<IResult>> action) {
+		try { return await action(); }
+		catch(BoardException e) when(e is not BoardStorageException) { return Fail(e); }
+	}
+
+	static IResult Fail(BoardException e) => e switch {
+		BoardNotFoundException => Results.Problem(e.Message, statusCode: StatusCodes.Status404NotFound),
+		BoardReferenceException => Results.Problem(e.Message, statusCode: StatusCodes.Status422UnprocessableEntity),
+		BoardRequestException => Results.Problem(e.Message, statusCode: StatusCodes.Status400BadRequest),
+		BoardVersionConflict conflict => Results.Json(new { error = "board-version", version = conflict.Version }, statusCode: StatusCodes.Status409Conflict),
+		_ => throw e,
+	};
 
 	static void Publish(AgentManager manager, BoardStore store, string projectId) =>
 		manager.Publish(new { type = "board", projectId, version = store.Version(projectId) });
