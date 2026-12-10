@@ -154,7 +154,7 @@ public class BoardStoreTests {
 		var entry = f.Store.History(f.ProjectId, moving.Id, 50, null).Entries[0].Entry;
 		Assert.Equal(BoardActions.CardUpdate, entry.Action);
 		Assert.Contains("column", entry.Summary);
-		Assert.Empty(f.Store.Read(f.ProjectId).Cards.Where(c => c.ColumnId == "col-backlog"));
+		Assert.DoesNotContain(f.Store.Read(f.ProjectId).Cards, c => c.ColumnId == "col-backlog");
 
 		var same = f.Store.PatchCard(f.ProjectId, moving.Id, new CardPatch { ColumnId = Optional<string>.Of("col-pending") }, null, null, "Sera");
 		Assert.Equal(3, f.Store.Version(f.ProjectId));
