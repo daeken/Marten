@@ -179,6 +179,7 @@ export type ServerEvent =
   | { type: 'agent_message'; message: AgentMessage }
   | { type: 'memory'; projectId: string }
   | { type: 'sera_message'; message: SeraMessage }
+  | { type: 'board'; projectId: string; version: number }
   | { type: 'config' };
 
 const TOKEN_KEY = 'marten.token';
@@ -205,9 +206,97 @@ export type TranscriptPage = { entries: Entry[]; hasOlder: boolean };
 
 export type PendingMessage = { id: string; text: string; mode: 'immediate' | 'queued' };
 
-class ApiError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
+// --- Kanban boards (docs/kanban.md) ---
+
+export interface BoardColumn { id: string; title: string; role?: string | null }
+
+/** A board read returns card summaries; a full card carries the arrays below. */
+export interface BoardCardSummary {
+  id: string;
+  columnId: string;
+  position: number;
+  title: string;
+  priority?: number | null;
+  labels?: string[];
+  acceptance?: { total: number; met: number } | null;
+  archived?: boolean;
+  updatedAt?: string;
+  progress?: string | null;
+  blockingDecisions?: number;
+  dependencies?: string[];
+  parentId?: string | null;
 }
+
+export interface BoardData { version: number; columns: BoardColumn[]; cards: BoardCardSummary[] }
+
+export interface BoardAcceptance { id: string; text: string; state: string }
+export interface BoardLink { kind: string; target: string; title?: string | null }
+export interface BoardDependency { cardId: string; kind?: string }
+export interface BoardEvidence { id?: string; kind: string; target: string; summary?: string | null; at?: string; by?: string }
+export interface BoardDecisionOption { label: string; description?: string }
+export interface BoardDecision {
+  id: string; question: string; context?: string | null; options?: BoardDecisionOption[];
+  recommendation?: string | null; blocking?: boolean; state?: string;
+  /** The chosen option's label, with any answer text after " — ". Null while open. */
+  answer?: string | null; at?: string;
+}
+export interface BoardWork { agentId: string; task?: string | null; note?: string | null; at?: string }
+
+export interface BoardCard {
+  id: string;
+  columnId: string;
+  position: number;
+  title: string;
+  description?: string | null;
+  spec?: string | null;
+  acceptance?: BoardAcceptance[];
+  priority?: number | null;
+  labels?: string[];
+  links?: BoardLink[];
+  dependencies?: (BoardDependency | string)[];
+  parentId?: string | null;
+  progress?: string | null;
+  evidence?: BoardEvidence[];
+  decisions?: BoardDecision[];
+  work?: BoardWork[];
+  budget?: { maxUsd: number } | null;
+  archived?: boolean;
+  createdAt?: string;
+  createdBy?: string;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface BoardHistoryEntry {
+  seq?: number; at: string; actor?: string; action: string; cardId?: string;
+  summary?: string; reason?: string; version?: number;
+}
+
+export interface BoardCardDetail extends BoardCard { history?: BoardHistoryEntry[] }
+export interface BoardHistoryPage { entries: BoardHistoryEntry[]; hasOlder: boolean }
+
+export interface BoardQuery { includeArchived?: boolean; column?: string; label?: string }
+export interface BoardCardPatch {
+  title?: string;
+  description?: string | null;
+  spec?: string | null;
+  progress?: string | null;
+  acceptance?: ({ id?: string; text: string; state: string })[] | null;
+  priority?: number | null;
+  labels?: string[] | null;
+  links?: BoardLink[] | null;
+  parentId?: string | null;
+  expectedVersion?: number;
+  expectedUpdatedAt?: string;
+}
+export interface BoardCardMove { columnId: string; position?: number; before?: string; after?: string }
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly problem?: unknown) { super(message); }
+}
+
+/** True for the 409 the board routes return on a stale expected version or card timestamp. */
+export const isConflict = (e: unknown) => e instanceof ApiError && e.status === 409;
 
 export class Api {
   constructor(private token: string) {}
@@ -222,8 +311,8 @@ export class Api {
     });
     if (res.status === 401) throw new Error('unauthorized');
     if (!res.ok) {
-      const problem = await res.json().catch(() => null);
-      throw new ApiError(problem?.detail ?? `${method} ${path} failed (${res.status})`, res.status);
+      const problem: { detail?: string } | null = await res.json().catch(() => null);
+      throw new ApiError(problem?.detail ?? `${method} ${path} failed (${res.status})`, res.status, problem);
     }
     const text = await res.text();
     return (text ? JSON.parse(text) : undefined) as T;
@@ -350,6 +439,50 @@ export class Api {
   pauseAgent = (id: string, paused: boolean) => this.call<AgentSummary>('POST', `/agents/${id}/pause`, { paused });
   pauseProject = (id: string, paused: boolean) => this.call<Project>('POST', `/projects/${id}/pause`, { paused });
   pauseAll = (paused: boolean) => this.call<void>('POST', '/pause', { paused });
+
+  private boardPath = (projectId: string) => `/projects/${encodeURIComponent(projectId)}/board`;
+  /** Card summaries plus columns; the server materialises the default columns on first read. */
+  board = (projectId: string, query: BoardQuery = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (query.includeArchived) params.set('includeArchived', 'true');
+    if (query.column) params.set('column', query.column);
+    if (query.label) params.set('label', query.label);
+    return this.call<BoardData>('GET', `${this.boardPath(projectId)}${params.size ? `?${params}` : ''}`, undefined, signal, true);
+  };
+  boardCard = (projectId: string, cardId: string, signal?: AbortSignal) =>
+    this.call<BoardCardDetail>('GET', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}`, undefined, signal, true);
+  boardHistory = (projectId: string, query: { card?: string; limit?: number; before?: number } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (query.card) params.set('card', query.card);
+    if (query.limit != null) params.set('limit', String(query.limit));
+    if (query.before != null) params.set('before', String(query.before));
+    return this.call<BoardHistoryPage>('GET', `${this.boardPath(projectId)}/history${params.size ? `?${params}` : ''}`, undefined, signal, true);
+  };
+  createCard = (projectId: string, body: { title: string; columnId?: string; description?: string | null; spec?: string | null; acceptance?: { text: string; state?: string }[]; priority?: number | null; labels?: string[]; links?: BoardLink[]; parentId?: string | null }) =>
+    this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards`, body);
+  updateCard = (projectId: string, cardId: string, patch: BoardCardPatch) =>
+    this.call<BoardCard>('PATCH', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}`, patch);
+  moveCard = (projectId: string, cardId: string, move: BoardCardMove) =>
+    this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/move`, move);
+  archiveCard = (projectId: string, cardId: string, archived: boolean) =>
+    this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/archive`, { archived });
+  addEvidence = (projectId: string, cardId: string, evidence: { kind: string; target: string; summary?: string | null }) =>
+    this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/evidence`, evidence);
+  attachWork = (projectId: string, cardId: string, work: { agentId: string; task?: string | null; note?: string | null }) =>
+    this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/work`, work);
+  askDecision = (projectId: string, cardId: string, decision: { question: string; context?: string | null; options: BoardDecisionOption[]; recommendation?: string | null; blocking?: boolean }) =>
+    this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/decisions`, decision);
+  /** `choice` is the 0-based option index; the server records the option's label. */
+  answerDecision = (projectId: string, cardId: string, decisionId: string, answer: { choice?: number | null; text?: string | null }) =>
+    this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/decisions/${encodeURIComponent(decisionId)}/answer`, answer);
+  createColumn = (projectId: string, column: { title: string; role?: string | null; position?: number }) =>
+    this.call<BoardData>('POST', `${this.boardPath(projectId)}/columns`, column);
+  updateColumn = (projectId: string, columnId: string, patch: { title?: string; role?: string | null; position?: number }) =>
+    this.call<BoardData>('PATCH', `${this.boardPath(projectId)}/columns/${encodeURIComponent(columnId)}`, patch);
+  moveColumn = (projectId: string, columnId: string, position: number) =>
+    this.call<BoardData>('POST', `${this.boardPath(projectId)}/columns/${encodeURIComponent(columnId)}/move`, { position });
+  deleteColumn = (projectId: string, columnId: string, targetColumnId?: string) =>
+    this.call<BoardData>('DELETE', `${this.boardPath(projectId)}/columns/${encodeURIComponent(columnId)}`, targetColumnId ? { targetColumnId } : undefined);
 
   /** Subscribe to runtime events, reconnecting with backoff. Returns an unsubscribe function. */
   events(onEvent: (e: ServerEvent) => void, onConnect: () => void): () => void {
