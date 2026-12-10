@@ -169,6 +169,24 @@ First-class project view beside conversations:
 Phase 1 ships no conversation UI: card conversations, the decision inbox and the cross-project
 overview are phase 2 and build on the same card records.
 
+## Phase 2b: work association and mechanical evidence
+
+A card records the work that serves it, and the work reports back on its own.
+
+- `card_work` (agent tool, and `POST …/cards/{cardId}/work` already exists over HTTP) attaches or
+  detaches one item: `{kind, target, title?, detach?}`. `kind` is one of `task`, `session`, `agent`,
+  `commit`, `pr`, `url`. `target` is the task number, agent id, commit sha, PR number or URL. One
+  card may carry many items; the same kind and target twice is a no-op, and detaching removes the
+  matching item only. Unknown kinds and self-referential targets are refused.
+- When a task that carries a completion check is marked done, Marten appends evidence to every card
+  whose work items name that task, in that project only: `kind: "test"`, `target` is the check
+  command, `summary` names the agent and task and says it passed. Identical evidence already on the
+  card is not repeated, and a card may receive at most one such append per task completion.
+- Mechanical evidence never changes acceptance criteria, never moves a card and never bumps the
+  board version twice: one mutation, one version.
+- This is the whole of the coupling between tasks and cards. A task does not know which cards name
+  it, cards do not own tasks, and removing a work item never changes the task.
+
 ## Phase 2a: card conversations
 
 A card thread is a conversation attached to one card, stored apart from `board.json` so chat never

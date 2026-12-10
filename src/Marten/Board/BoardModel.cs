@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -18,6 +19,8 @@ public static class BoardActions {
 	public const string DecisionAnswer = "decision.answer";
 	public const string EvidenceAdd = "evidence.add";
 	public const string WorkAttach = "work.attach";
+	/// <summary>Not in docs/kanban.md's list: detaching is a mutation, so it needs an action of its own.</summary>
+	public const string WorkDetach = "work.detach";
 }
 
 /// <summary>Stored strings rather than enums, so a board written by a newer build still reads.</summary>
@@ -145,6 +148,12 @@ public sealed record EvidenceItem {
 	public string? Summary { get; init; }
 	public DateTimeOffset At { get; init; }
 	public string? By { get; init; }
+	/// <summary>
+	/// Marten appended this itself, because a task's completion check passed, rather than a person or an agent adding
+	/// it. Written as <c>automatic: true</c> only on those items, so a client can tell them from hand-added evidence.
+	/// </summary>
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+	public bool Automatic { get; init; }
 }
 
 public sealed record DecisionOption {
@@ -166,10 +175,54 @@ public sealed record DecisionItem {
 }
 
 public sealed record WorkItem {
+	/// <summary>Whose work it is: the agent that attached it, or the agent a work item of kind agent names.</summary>
 	public string AgentId { get; init; } = "";
+	/// <summary>The task number on <see cref="AgentId"/>'s list, also mirrored here so phase-1 items keep reading.</summary>
 	public string? Task { get; init; }
 	public string? Note { get; init; }
+	/// <summary>One of <see cref="BoardWorkKinds"/>; null on an item attached before card_work existed.</summary>
+	public string? Kind { get; init; }
+	/// <summary>The work itself: a task number, session or agent id, commit sha, pull request number or URL.</summary>
+	public string? Target { get; init; }
+	public string? Title { get; init; }
 	public DateTimeOffset At { get; init; }
+}
+
+/// <summary>
+/// The kinds of work a card records, stored as strings so a board written by a newer build still reads. An item is
+/// identified by its kind and target: attaching the same pair twice is the same association.
+/// </summary>
+public static class BoardWorkKinds {
+	public const string Task = "task", Session = "session", Agent = "agent", Commit = "commit", Pr = "pr", Url = "url";
+
+	/// <summary>In the order the tools document them.</summary>
+	public static IReadOnlyList<string> All { get; } = [Task, Session, Agent, Commit, Pr, Url];
+
+	public static string List => string.Join(", ", All);
+
+	/// <summary>The stored form of a kind argument, or null when it is not one of the six.</summary>
+	public static string? Normalize(string? kind) {
+		var text = (kind ?? "").Trim().ToLowerInvariant();
+		return All.Contains(text, StringComparer.Ordinal) ? text : null;
+	}
+
+	/// <summary>
+	/// Whether the item already is this kind and target. A phase 1 item carries only an agent, a task and a note, so it
+	/// never matches: there is nothing to detach it by, and the two shapes stay distinct on the card.
+	/// </summary>
+	public static bool Same(WorkItem item, string kind, string target) =>
+		item.Kind is { Length: > 0 } itemKind &&
+		string.Equals(itemKind, kind, StringComparison.OrdinalIgnoreCase) &&
+		string.Equals((item.Target ?? "").Trim(), target, StringComparison.OrdinalIgnoreCase);
+
+	/// <summary>Whether the item names this agent's task, in either the card_work or the phase-1 shape.</summary>
+	public static bool NamesTask(WorkItem item, string agentId, int taskId) {
+		if(!string.Equals(item.AgentId, agentId, StringComparison.Ordinal) ||
+			item.Kind is { Length: > 0 } kind && !string.Equals(kind, Task, StringComparison.OrdinalIgnoreCase))
+			return false;
+		var named = (item.Kind == null ? item.Task : item.Target)?.Trim();
+		return named == taskId.ToString(CultureInfo.InvariantCulture);
+	}
 }
 
 public sealed record Budget {
@@ -271,6 +324,28 @@ public sealed record EvidenceAdd {
 
 public sealed record WorkAdd {
 	public string AgentId { get; init; } = "";
+	public string? Task { get; init; }
+	public string? Note { get; init; }
+}
+
+/// <summary>One card_work item: what kind of work, the thing itself, and optionally a few words about it.</summary>
+public sealed record WorkAttach {
+	public string Kind { get; init; } = "";
+	public string Target { get; init; } = "";
+	public string? Title { get; init; }
+}
+
+/// <summary>
+/// The body of a POST to a card's work route: phase 2b's <c>{kind, target, title?, detach?}</c>, with the phase 1
+/// <c>{agentId, task, note}</c> still accepted so a client that predates kind and target keeps working.
+/// </summary>
+public sealed record WorkPost {
+	public string? Kind { get; init; }
+	public string? Target { get; init; }
+	public string? Title { get; init; }
+	public bool? Detach { get; init; }
+	/// <summary>Names the work's owner with kind and target; the phase 1 attach on its own.</summary>
+	public string? AgentId { get; init; }
 	public string? Task { get; init; }
 	public string? Note { get; init; }
 }

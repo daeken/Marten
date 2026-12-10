@@ -116,6 +116,66 @@ public class BoardEndpointTests {
 	}
 
 	[Fact]
+	public async Task WorkRouteTakesKindAndTargetDetachesAndKeepsThePhaseOneShape() {
+		await using var app = await App.Start();
+		var id = await Create(app, "work by kind");
+		var cardPath = app.BoardPath + "/cards/" + id;
+		var store = app.Manager.Boards!;
+		var version = store.Version(app.ProjectId);
+
+		using(var attached = await app.Send(HttpMethod.Post, cardPath + "/work",
+			"""{"kind":"commit","target":" abc1234 ","title":"renderer builds"}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, attached.StatusCode);
+			var item = Assert.Single((await Body(attached))["work"]!.AsArray())!;
+			Assert.Equal("commit", item["kind"]!.GetValue<string>());
+			Assert.Equal("abc1234", item["target"]!.GetValue<string>());
+			Assert.Equal("renderer builds", item["title"]!.GetValue<string>());
+			Assert.Equal(version + 1, store.Version(app.ProjectId));
+		}
+
+		// The same kind and target is the same association: the card comes back and nothing is written.
+		lock(app.Events) app.Events.Clear();
+		using(var again = await app.Send(HttpMethod.Post, cardPath + "/work", """{"kind":"commit","target":"abc1234"}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, again.StatusCode);
+			Assert.Single((await Body(again))["work"]!.AsArray());
+			Assert.Equal(version + 1, store.Version(app.ProjectId));
+		}
+		lock(app.Events) Assert.Empty(app.Events);
+
+		using(var detached = await app.Send(HttpMethod.Post, cardPath + "/work", """{"kind":"commit","target":"abc1234","detach":true}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, detached.StatusCode);
+			Assert.Empty((await Body(detached))["work"]!.AsArray());
+			Assert.Equal(version + 2, store.Version(app.ProjectId));
+		}
+		using(var missing = await app.Send(HttpMethod.Post, cardPath + "/work", """{"kind":"commit","target":"abc1234","detach":true}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, missing.StatusCode);
+			Assert.Equal(version + 2, store.Version(app.ProjectId));
+		}
+
+		using(var noPair = await app.Send(HttpMethod.Post, cardPath + "/work", """{"detach":true}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.BadRequest, noPair.StatusCode);
+			Assert.Contains("kind and target", await noPair.Content.ReadAsStringAsync());
+		}
+		using(var noWork = await app.Send(HttpMethod.Post, cardPath + "/work", """{}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, noWork.StatusCode);
+		using(var unknownKind = await app.Send(HttpMethod.Post, cardPath + "/work", """{"kind":"banana","target":"x"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, unknownKind.StatusCode);
+
+		// A phase 1 client still attaches, and the row it wrote has no kind and target to detach by.
+		using(var legacy = await app.Send(HttpMethod.Post, cardPath + "/work", """{"agentId":"agent-1","task":"build","note":"started"}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, legacy.StatusCode);
+			var item = Assert.Single((await Body(legacy))["work"]!.AsArray())!;
+			Assert.Equal("agent-1", item["agentId"]!.GetValue<string>());
+			Assert.Null(item["kind"]);
+		}
+		using(var legacyDetach = await app.Send(HttpMethod.Post, cardPath + "/work", """{"kind":"task","target":"build","detach":true}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.BadRequest, legacyDetach.StatusCode);
+			Assert.Contains("phase 1", await legacyDetach.Content.ReadAsStringAsync());
+		}
+		Assert.Single(store.Card(app.ProjectId, id)!.Work);
+	}
+
+	[Fact]
 	public async Task OnlyOperatorAndPairedCredentialsReachTheBoard() {
 		await using var app = await App.Start();
 		using(var anonymous = await app.Get(app.BoardPath, null)) Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);

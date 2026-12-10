@@ -251,6 +251,95 @@ public sealed partial class BoardStore(Func<AgentManager> manager) {
 		return new Applied<BoardCard>(board with { Cards = cards }, history, card);
 	});
 
+	/// <summary>
+	/// Attach one work item. The same kind and target twice is the same association, so it writes nothing and bumps
+	/// no version; the card comes back either way with whether anything changed.
+	/// </summary>
+	public (BoardCard Card, bool Changed) AttachWork(string projectId, string cardId, WorkAttach add, string agentId, string actor) =>
+		Mutate(projectId, board => {
+			var kind = BoardWorkKinds.Normalize(add.Kind)
+				?? throw new BoardRequestException($"Unknown work kind \"{add.Kind}\": use {BoardWorkKinds.List}.");
+			var target = Clean(add.Target) ?? throw new BoardRequestException("Work needs a target.");
+			var (index, card) = RequireCardIndex(board, cardId);
+			if(card.Work.Any(work => BoardWorkKinds.Same(work, kind, target)))
+				return new Applied<(BoardCard Card, bool Changed)>(board, null, (card, false));
+			var now = DateTimeOffset.UtcNow;
+			card = card with {
+				Work = [..card.Work, new WorkItem {
+					// A work item naming an agent is that agent's work; everything else is the work of whoever attached it.
+					AgentId = kind == BoardWorkKinds.Agent ? target : Clean(agentId) ?? "",
+					Task = kind == BoardWorkKinds.Task ? target : null,
+					Kind = kind, Target = target, Title = Clean(add.Title), At = now,
+				}],
+				UpdatedAt = now, UpdatedBy = actor,
+			};
+			var cards = board.Cards.ToList();
+			cards[index] = card;
+			var history = new BoardHistoryEntry {
+				At = now, Actor = actor, Action = BoardActions.WorkAttach, CardId = card.Id,
+				Summary = $"Attached {kind} {target} to \"{card.Title}\".",
+			};
+			return new Applied<(BoardCard Card, bool Changed)>(board with { Cards = cards }, history, (card, true));
+		});
+
+	/// <summary>
+	/// Detach the one item with this kind and target, leaving every other item alone. An item the card does not
+	/// carry is not an error and changes nothing; detaching never touches the task the item named.
+	/// </summary>
+	public (BoardCard Card, bool Changed) DetachWork(string projectId, string cardId, WorkAttach work, string actor) =>
+		Mutate(projectId, board => {
+			var kind = BoardWorkKinds.Normalize(work.Kind)
+				?? throw new BoardRequestException($"Unknown work kind \"{work.Kind}\": use {BoardWorkKinds.List}.");
+			var target = Clean(work.Target) ?? throw new BoardRequestException("Work needs a target.");
+			var (index, card) = RequireCardIndex(board, cardId);
+			var at = card.Work.FindIndex(item => BoardWorkKinds.Same(item, kind, target));
+			if(at < 0) {
+				// Nothing to match on a phase 1 item, so say why rather than reporting a no-op that looks like success.
+				if(kind == BoardWorkKinds.Task && card.Work.Any(item => string.IsNullOrEmpty(item.Kind) &&
+					string.Equals((item.Task ?? "").Trim(), target, StringComparison.OrdinalIgnoreCase)))
+					throw new BoardRequestException("That item was attached in the phase 1 shape (agent, task, note) and carries no kind and target, so it cannot be detached. Nothing changed.");
+				return new Applied<(BoardCard Card, bool Changed)>(board, null, (card, false));
+			}
+			var items = card.Work.ToList();
+			items.RemoveAt(at);
+			var now = DateTimeOffset.UtcNow;
+			card = card with { Work = items, UpdatedAt = now, UpdatedBy = actor };
+			var cards = board.Cards.ToList();
+			cards[index] = card;
+			var history = new BoardHistoryEntry {
+				At = now, Actor = actor, Action = BoardActions.WorkDetach, CardId = card.Id,
+				Summary = $"Detached {kind} {target} from \"{card.Title}\".",
+			};
+			return new Applied<(BoardCard Card, bool Changed)>(board with { Cards = cards }, history, (card, true));
+		});
+
+	/// <summary>
+	/// Append evidence unless an identical item is already on the card. Mechanical evidence from a passing completion
+	/// check goes through here with <paramref name="automatic"/> set, so a repeated completion writes nothing, one new
+	/// fact is one version bump, and a client can tell Marten's own evidence from a hand-added one.
+	/// </summary>
+	public bool AddEvidenceOnce(string projectId, string cardId, EvidenceAdd add, string actor, bool automatic = false) => Mutate(projectId, board => {
+		var kind = Clean(add.Kind) ?? throw new BoardRequestException("Evidence needs a kind.");
+		var target = Clean(add.Target) ?? throw new BoardRequestException("Evidence needs a target.");
+		var summary = Clean(add.Summary);
+		var (index, card) = RequireCardIndex(board, cardId);
+		if(card.Evidence.Any(e => SameText(e.Kind, kind) && SameText(e.Target, target) && SameText(e.Summary, summary)))
+			return new Applied<bool>(board, null, false);
+		var now = DateTimeOffset.UtcNow;
+		var evidence = new EvidenceItem {
+			Id = NextId(card.Evidence.Select(e => e.Id), "ev-"), Kind = kind, Target = target, Summary = summary, At = now, By = actor,
+			Automatic = automatic,
+		};
+		card = card with { Evidence = [..card.Evidence, evidence], UpdatedAt = now, UpdatedBy = actor };
+		var cards = board.Cards.ToList();
+		cards[index] = card;
+		var history = new BoardHistoryEntry {
+			At = now, Actor = actor, Action = BoardActions.EvidenceAdd, CardId = card.Id,
+			Summary = $"Attached {kind} evidence {target} to \"{card.Title}\".",
+		};
+		return new Applied<bool>(board with { Cards = cards }, history, true);
+	});
+
 	public BoardCard AskDecision(string projectId, string cardId, DecisionAsk ask, string actor) => Mutate(projectId, board => {
 		var question = Clean(ask.Question) ?? throw new BoardRequestException("A decision needs a question.");
 		var options = (ask.Options ?? []).Select(o => new DecisionOption {
@@ -599,6 +688,10 @@ public sealed partial class BoardStore(Func<AgentManager> manager) {
 			for(var i = 0; i < ordered.Count; i++)
 				ordered[i] = ordered[i] with { Position = BoardDefaults.PositionStep * (i + 1) };
 	}
+
+	/// <summary>Trimmed, case-insensitive text equality: what "identical evidence" means for a mechanical append.</summary>
+	static bool SameText(string? a, string? b) =>
+		string.Equals((a ?? "").Trim(), (b ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
 
 	static bool Same<T>(IReadOnlyList<T> a, IReadOnlyList<T> b) =>
 		a.Count == b.Count && a.Zip(b, (x, y) => EqualityComparer<T>.Default.Equals(x, y)).All(same => same);

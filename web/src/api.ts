@@ -233,7 +233,7 @@ export interface BoardData { version: number; columns: BoardColumn[]; cards: Boa
 export interface BoardAcceptance { id: string; text: string; state: string }
 export interface BoardLink { kind: string; target: string; title?: string | null }
 export interface BoardDependency { cardId: string; kind?: string }
-export interface BoardEvidence { id?: string; kind: string; target: string; summary?: string | null; at?: string; by?: string }
+export interface BoardEvidence { id?: string; kind: string; target: string; summary?: string | null; at?: string; by?: string; automatic?: boolean }
 export interface BoardDecisionOption { label: string; description?: string }
 export interface BoardDecision {
   id: string; question: string; context?: string | null; options?: BoardDecisionOption[];
@@ -241,7 +241,20 @@ export interface BoardDecision {
   /** The chosen option's label, with any answer text after " — ". Null while open. */
   answer?: string | null; at?: string;
 }
-export interface BoardWork { agentId: string; task?: string | null; note?: string | null; at?: string }
+/**
+ * A card's work item. Phase 2b records `{kind, target, title}`; a phase 1 board still holds
+ * `{agentId, task, note}`, and `work.ts` reads both.
+ */
+export interface BoardWork {
+  kind?: string;
+  target?: string;
+  title?: string | null;
+  agentId?: string;
+  task?: string | null;
+  note?: string | null;
+  at?: string;
+}
+export interface BoardWorkAdd { kind: string; target: string; title?: string | null }
 
 export interface BoardCard {
   id: string;
@@ -485,8 +498,11 @@ export class Api {
     this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/archive`, { archived });
   addEvidence = (projectId: string, cardId: string, evidence: { kind: string; target: string; summary?: string | null }) =>
     this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/evidence`, evidence);
-  attachWork = (projectId: string, cardId: string, work: { agentId: string; task?: string | null; note?: string | null }) =>
+  /** Attaches one work item; the same route with `detach` removes the matching item. */
+  attachWork = (projectId: string, cardId: string, work: BoardWorkAdd) =>
     this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/work`, work);
+  detachWork = (projectId: string, cardId: string, work: { kind: string; target: string }) =>
+    this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/work`, { ...work, detach: true });
   askDecision = (projectId: string, cardId: string, decision: { question: string; context?: string | null; options: BoardDecisionOption[]; recommendation?: string | null; blocking?: boolean }) =>
     this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/decisions`, decision);
   /** `choice` is the 0-based option index; the server records the option's label. */

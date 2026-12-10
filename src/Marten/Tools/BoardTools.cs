@@ -320,6 +320,18 @@ sealed class BoardAccess(AgentManager manager) {
 	public CardText Evidence(string projectId, string cardId, string kind, string target, string? summary, Agent actor) =>
 		Map(Translate(() => Store.AddEvidence(projectId, cardId, new EvidenceAdd { Kind = kind, Target = target, Summary = summary }, BoardScope.Actor(actor)), cardId));
 
+	/// <summary>Attach one work item, and say whether the card already listed it.</summary>
+	public (CardText Card, bool Changed) AttachWork(string projectId, string cardId, WorkAttach add, Agent actor) {
+		var (card, changed) = Translate(() => Store.AttachWork(projectId, cardId, add, actor.Info.Id, BoardScope.Actor(actor)), cardId);
+		return (Map(card), changed);
+	}
+
+	/// <summary>Detach the one matching work item, and say whether the card carried it.</summary>
+	public (CardText Card, bool Changed) DetachWork(string projectId, string cardId, WorkAttach work, Agent actor) {
+		var (card, changed) = Translate(() => Store.DetachWork(projectId, cardId, work, BoardScope.Actor(actor)), cardId);
+		return (Map(card), changed);
+	}
+
 	public CardText Decide(string projectId, string cardId, string question, IReadOnlyList<string> options, string? recommendation, bool blocking, Agent actor) =>
 		Map(Translate(() => Store.AskDecision(projectId, cardId, new DecisionAsk {
 			Question = question, Recommendation = recommendation, Blocking = blocking,
@@ -352,11 +364,26 @@ sealed class BoardAccess(AgentManager manager) {
 		Acceptance = card.Acceptance.Select(a => $"{State(a.State)} {a.Id}: {a.Text}").ToList(),
 		Description = card.Description, Spec = card.Spec,
 		Links = card.Links.Select(l => $"{l.Kind}: {l.Target}{(l.Title is { Length: > 0 } t ? $" ({t})" : "")}").ToList(),
-		Evidence = card.Evidence.Select(e => $"{e.Kind} {e.Target}{(e.Summary is { Length: > 0 } s ? $": {BoardScope.Clip(BoardScope.OneLine(s), 300)}" : "")} (by {e.By}, {BoardScope.When(e.At)})").ToList(),
+		Evidence = card.Evidence.Select(e => $"{(e.Automatic ? "automatic " : "")}{e.Kind} {e.Target}{(e.Summary is { Length: > 0 } s ? $": {BoardScope.Clip(BoardScope.OneLine(s), 300)}" : "")} (by {e.By}, {BoardScope.When(e.At)})").ToList(),
 		Decisions = card.Decisions.Select(Decision).ToList(),
-		Work = card.Work.Select(w => $"{w.AgentId}{(w.Task is { Length: > 0 } t ? $" task {t}" : "")}{(w.Note is { Length: > 0 } n ? $": {n}" : "")} ({BoardScope.When(w.At)})").ToList(),
+		Work = card.Work.Select(WorkLine).ToList(),
 		History = history?.Select(h => $"{BoardScope.When(h.Entry.At)} {h.Entry.Actor}: {h.Entry.Action} — {h.Entry.Summary}").ToList() ?? [],
 	};
+
+	/// <summary>One work item: what it is, a few words on it, who it belongs to and when it was attached.</summary>
+	static string WorkLine(WorkItem work) {
+		string line;
+		if(work.Kind is { Length: > 0 } kind) {
+			line = $"{kind} {work.Target}";
+			if(BoardScope.OneLine(work.Title) is { } title) line += $" — {BoardScope.Clip(title, BoardScope.RowTitleChars)}";
+			// For a work item naming an agent the agent is the target, so only say "by" for anything else.
+			if(work.AgentId is { Length: > 0 } owner && owner != work.Target) line += $" (by {owner})";
+		} else {
+			line = $"{work.AgentId}{(work.Task is { Length: > 0 } task ? $" task {task}" : "")}";
+		}
+		if(BoardScope.OneLine(work.Note) is { } note) line += $": {BoardScope.Clip(note, BoardScope.RowProgressChars)}";
+		return $"{line} ({BoardScope.When(work.At)})";
+	}
 
 	static bool Met(string state) => string.Equals((state ?? "").Trim(), BoardStates.Met, StringComparison.OrdinalIgnoreCase);
 	static string State(string state) => Met(state) ? BoardStates.Met : BoardStates.Pending;
@@ -564,6 +591,67 @@ internal sealed class CardEvidenceTool(Func<AgentManager> manager) : ITool {
 		var card = call.Store.Evidence(call.Project.Info.Id, args.ReqString("cardId").Trim(), kind, target, args.OptString("summary"), call.Agent);
 		return Task.FromResult(new ToolOutput($"Added {kind} evidence {target} to {card.Id} \"{BoardScope.OneLine(card.Title)}\"."));
 	}
+}
+
+internal sealed class CardWorkTool(Func<AgentManager> manager) : ITool {
+	public const string ToolName = "card_work";
+	public string Name => ToolName;
+	public string Description =>
+		"Associate one piece of work with a card, or detach it. kind is task, session, agent, commit, pr or url; target is " +
+		"the task number, session or agent id, commit sha, pull request number or URL, and title is a few words on it. " +
+		"Attaching the same kind and target twice is a no-op that still succeeds; detach removes only the matching item and " +
+		"never touches the task. When a task that a card names is marked done with a passing check, Marten records that as " +
+		"test evidence by itself. Association changes no execution: a card never starts, stops, messages or spends on an agent.";
+	public JsonObject Parameters => Schema.Object(
+		("project", Schema.Str("Project id or name. Null for your own; only your own project's board is reachable.", nullable: true)),
+		("cardId", Schema.Str("Card id, e.g. c-1a2b3c4d.")),
+		("kind", Schema.Enum("What kind of work it is.", BoardWorkKinds.Task, BoardWorkKinds.Session, BoardWorkKinds.Agent,
+			BoardWorkKinds.Commit, BoardWorkKinds.Pr, BoardWorkKinds.Url)),
+		("target", Schema.Str("The work itself: a task number, session or agent id, commit sha, pull request number or URL.")),
+		("title", Schema.Str("A few words on what it is. Null for none.", nullable: true)),
+		("detach", BoardScope.NullableFlag("True to remove the matching item; null or false to attach it.")));
+
+	public Task<ToolOutput> InvokeAsync(IToolContext ctx, JsonObject args, CancellationToken ct) {
+		var call = BoardScope.Open(manager, ctx, args);
+		var cardId = args.ReqString("cardId").Trim();
+		var rawKind = args.ReqString("kind");
+		var kind = BoardWorkKinds.Normalize(rawKind)
+			?? throw new ToolException($"Unknown work kind \"{rawKind.Trim()}\": use {BoardWorkKinds.List}.");
+		var target = Target(args.ReqString("target")) ?? throw new ToolException(
+			"Work needs a target: a task number, session or agent id, commit sha, pull request number or URL.");
+		if(kind == BoardWorkKinds.Agent && SelfReference(call.Agent, target) is { } self)
+			throw new ToolException($"You can't attach {self} as work on a card: name the other agent whose work it is, or attach your task.");
+		var work = new WorkAttach { Kind = kind, Target = target, Title = args.OptString("title") };
+		var projectId = call.Project.Info.Id;
+		if(BoardScope.Flag(args, "detach") ?? false) {
+			var (card, removed) = call.Store.DetachWork(projectId, cardId, work, call.Agent);
+			var items = Count(card.Work.Count, "work item");
+			return Task.FromResult(new ToolOutput(removed
+				? $"Detached {kind} {target} from {card.Id} \"{BoardScope.OneLine(card.Title)}\" ({items}). Detaching changes no task."
+				: $"{card.Id} has no {kind} {target} work item; nothing changed ({items})."));
+		}
+		var (attached, added) = call.Store.AttachWork(projectId, cardId, work, call.Agent);
+		var count = Count(attached.Work.Count, "work item");
+		return Task.FromResult(new ToolOutput(added
+			? $"Attached {kind} {target} to {attached.Id} \"{BoardScope.OneLine(attached.Title)}\" ({count})."
+			: $"{attached.Id} already lists {kind} {target}; nothing changed ({count})."));
+	}
+
+	/// <summary>A target with surrounding space gone and a leading # off a number, so "#12" and "12" are one item.</summary>
+	static string? Target(string? target) {
+		var text = (target ?? "").Trim();
+		if(text.Length == 0) return null;
+		if(text[0] == '#' && text.Length > 1 && text[1..].All(char.IsAsciiDigit)) text = text[1..];
+		return text;
+	}
+
+	/// <summary>How the target names the caller, when it does: its agent id or its name, so a card can't cite itself.</summary>
+	static string? SelfReference(Agent agent, string target) =>
+		string.Equals(target, agent.Info.Id, StringComparison.OrdinalIgnoreCase) || string.Equals(target, agent.Info.Name, StringComparison.OrdinalIgnoreCase)
+			? $"{agent.Info.Name} ({agent.Info.Id})"
+			: null;
+
+	static string Count(int count, string noun) => count == 1 ? $"1 {noun}" : $"{count} {noun}s";
 }
 
 internal sealed class CardReplyTool(Func<AgentManager> manager) : ITool {
