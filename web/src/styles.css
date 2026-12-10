@@ -409,6 +409,31 @@ button.on { border-color: var(--accent); }
   .card-detail { border-left: none; padding: 12px 14px 48px; }
 }
 
+/* --- Cross-project overview: one tile per project, counts only --- */
+/* The banner sits inside the page's padding, so it reads as part of the page, not as a strip across the window. */
+.overview-error { padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; margin: 8px 0 0; }
+.overview-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; margin-top: 16px; }
+.overview-project { display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; text-align: left; }
+/* Only a board opens, so only a board tile looks and behaves like a link. */
+.overview-project:not(.no-board):not(.unavailable) { cursor: pointer; }
+.overview-project:not(.no-board):not(.unavailable):hover { border-color: var(--accent); }
+.overview-project p { margin: 0; }
+.overview-project-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.overview-name { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.overview-project-head .tag { margin-left: auto; }
+.overview-labels { display: flex; flex-wrap: wrap; gap: 6px; }
+.overview-labels .tag { margin-left: 0; }
+.overview-columns { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; list-style: none; font-size: 12px; }
+.overview-columns li { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
+.overview-column-title { color: var(--muted); overflow-wrap: anywhere; }
+.overview-column-count { font-weight: 600; }
+.overview-acceptance { display: flex; align-items: center; gap: 8px; }
+.overview-bar { flex: 1 1 80px; min-width: 60px; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; }
+.overview-bar > span { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
+.overview-project-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: auto; }
+.overview-project.no-board { border-style: dashed; }
+.overview-project.unavailable { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+
 /* --- Card conversation --- */
 .card-thread .banner { margin: 6px 0; }
 .card-thread-older { align-self: flex-start; padding: 0; margin-bottom: 4px; }

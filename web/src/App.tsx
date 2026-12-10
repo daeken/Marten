@@ -3,13 +3,14 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { DevicePairing } from './DevicePairing';
 import { JevSettings } from './JevSettings';
-import { AgentMessage, AgentSummary, Api, Backend, BackupStatus, DecisionInboxItem, Entry, NotebookCell, OutsideClient, McpServer, Project, ProjectMemory, Schedule, ScriptToolInfo, SeraMessage, ServerEvent, Status_, TaskItem, takeToken, TranscriptPage, transcriptPageSize } from './api';
+import { AgentMessage, AgentSummary, Api, Backend, BackupStatus, DecisionInboxItem, Entry, NotebookCell, OutsideClient, OverviewData, McpServer, Project, ProjectMemory, Schedule, ScriptToolInfo, SeraMessage, ServerEvent, Status_, TaskItem, takeToken, TranscriptPage, transcriptPageSize } from './api';
 import { ProcessPanels } from './ProcessPanels';
 import { ArtifactCards } from './ArtifactCards';
 import { Composer, ComposerDrafts } from './Composer';
 import { Board } from './Board';
 import { CardDetail } from './CardDetail';
 import { DecisionInbox } from './DecisionInbox';
+import { OverviewPage } from './OverviewPage';
 import { decisionCounts, withoutDecision } from './decisions';
 import { AGENT_STATUS_LABELS } from './work';
 
@@ -44,7 +45,7 @@ function mergeEntries(a: Entry[], b: Entry[]): Entry[] {
   return [...bySeq.values()].sort((x, y) => x.seq - y.seq);
 }
 
-const isAgentId = (id: string) => !id.includes(':') && !['inbox', 'processes', 'messages', 'settings'].includes(id);
+const isAgentId = (id: string) => !id.includes(':') && !['overview', 'inbox', 'processes', 'messages', 'settings'].includes(id);
 
 /** "2 decisions · 1 blocking", so the count says what kind of waiting it is. */
 const decisionCountTitle = ({ open, blocking }: { open: number; blocking: number }) =>
@@ -84,6 +85,9 @@ export function App() {
   /** Open decisions across every project, as the server serves them: blocking first, then oldest. */
   const [decisions, setDecisions] = useState<DecisionInboxItem[] | null>(null);
   const [decisionsError, setDecisionsError] = useState<string | null>(null);
+  /** Every project's board at a glance: one read of the overview, refreshed when any board moves. */
+  const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
   const [drafts] = useState(() => new ComposerDrafts());
   /** Changes whenever a backend connects or disconnects, so the model list refetches. */
   const connected = status ? [status.auth.connected, ...status.backends.map(b => b.connected)].map(Number).join('') : '';
@@ -148,13 +152,34 @@ export function App() {
   }, [api]);
   useEffect(() => { void loadDecisions(); }, [loadDecisions]);
 
-  /** Board events arrive in bursts; one read just after the batch keeps the count current without polling. */
-  const decisionsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const queueDecisions = useCallback(() => {
-    if (decisionsTimer.current !== null) return;
-    decisionsTimer.current = setTimeout(() => { decisionsTimer.current = null; void loadDecisions(); }, 300);
-  }, [loadDecisions]);
-  useEffect(() => () => { if (decisionsTimer.current !== null) clearTimeout(decisionsTimer.current); }, []);
+  const overviewRequest = useRef(0);
+  /** One read of the overview; like the inbox, a slower earlier read never overwrites a newer one. */
+  const loadOverview = useCallback(async () => {
+    if (!api) return;
+    const request = ++overviewRequest.current;
+    try {
+      const data = await api.overview();
+      if (request !== overviewRequest.current) return;
+      setOverview(data);
+      setOverviewError(null);
+    } catch (e) {
+      if (request !== overviewRequest.current) return;
+      setOverviewError((e as Error).message);
+    }
+  }, [api]);
+  useEffect(() => { void loadOverview(); }, [loadOverview]);
+
+  /** Board events arrive in bursts; one read just after the batch keeps the counts current without polling. */
+  const boardReadsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queueBoardReads = useCallback(() => {
+    if (boardReadsTimer.current !== null) return;
+    boardReadsTimer.current = setTimeout(() => {
+      boardReadsTimer.current = null;
+      void loadDecisions();
+      void loadOverview();
+    }, 300);
+  }, [loadDecisions, loadOverview]);
+  useEffect(() => () => { if (boardReadsTimer.current !== null) clearTimeout(boardReadsTimer.current); }, []);
 
   useEffect(() => {
     if (!api) return;
@@ -209,8 +234,9 @@ export function App() {
           break;
         case 'board':
           setBoardVersions(v => (v[e.projectId] ?? 0) >= e.version ? v : { ...v, [e.projectId]: e.version });
-          // A card decision was asked, answered or withdrawn; one coalesced read keeps the count honest.
-          queueDecisions();
+          // A card moved or a decision was asked, answered or withdrawn; one coalesced read keeps both
+          // the inbox count and the overview honest.
+          queueBoardReads();
           break;
         case 'card-message':
           setCardMessageSeqs(v => trackCardMessageSeq(v, e));
@@ -230,8 +256,9 @@ export function App() {
       refresh();
       if (selectedRef.current) loadTranscript(selectedRef.current);
       void loadDecisions();
+      void loadOverview();
     });
-  }, [api, refresh, loadTranscript, loadDecisions, queueDecisions]);
+  }, [api, refresh, loadTranscript, loadDecisions, loadOverview, queueBoardReads]);
 
   if (!token || error === 'unauthorized')
     return <TokenGate expired={!!token} />;
@@ -246,6 +273,9 @@ export function App() {
     main = <><AgentView key={agent.id} api={api} agent={agent} pendingTick={pendingTick} drafts={drafts} project={project} agents={status.agents} models={models} tick={tick} defaultModel={status.config.model ?? status.config.defaultModel ?? models[0]} defaultEffort={status.config.effort} onChange={refresh} onSelect={setSelected} entries={tail?.id === agent.id ? tail.entries : undefined} hasOlder={tail?.id === agent.id && tail.hasOlder} streaming={streaming[agent.id] ?? ''} runningCall={running[agent.id]} />{tailError?.id === agent.id && <div role="alert" className="banner">Couldn’t load the transcript: {tailError.message} <button onClick={() => loadTranscript(agent.id)}>Retry</button></div>}</>;
   else if (selected === 'processes')
     main = <ProcessesView api={api} tick={tick} onSelect={setSelected} />;
+  else if (selected === 'overview')
+    main = <OverviewPage data={overview} error={overviewError} onReload={loadOverview}
+      onOpenProject={id => setSelected(`board:${id}`)} />;
   else if (selected === 'inbox')
     main = <InboxView api={api} status={status} tick={tick + status.inbox * 1000 + status.openQuestions} onSelect={setSelected}
       decisions={decisions} decisionsError={decisionsError} onReloadDecisions={loadDecisions}
@@ -270,7 +300,7 @@ export function App() {
 
   const select = (id: string) => { setSelected(id); setNavOpen(false); };
   const openDecisions = decisionCounts(decisions);
-  const title = agent?.name ?? (selected === 'inbox' ? 'Inbox' : selected === 'messages' ? 'Messages' : selected === 'processes' ? 'Background processes'
+  const title = agent?.name ?? (selected === 'overview' ? 'Overview' : selected === 'inbox' ? 'Inbox' : selected === 'messages' ? 'Messages' : selected === 'processes' ? 'Background processes'
     : selected?.startsWith('memory:') ? 'Memory' : boardSel ? (boardSel.cardId ? 'Card' : 'Board')
     : selected === 'new:project' ? 'New project' : 'Marten');
   return (
@@ -398,6 +428,10 @@ function Sidebar({ api, status, decisions, selected, onSelect, onChange }: {
             {status.backends.map(b => <BackendRow key={b.provider} api={api} backend={b} onChange={onChange} />)}
           </section>
         </details>
+        <button className={`agent overview ${selected === 'overview' ? 'active' : ''}`} onClick={() => onSelect('overview')}
+          title="Every project's board at a glance">
+          <span className="name">Overview</span>
+        </button>
         <button className={`agent inbox ${selected === 'inbox' ? 'active' : ''}`} onClick={() => onSelect('inbox')}>
           <span className="name">Inbox</span>
           {status.openQuestions > 0

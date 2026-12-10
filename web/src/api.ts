@@ -245,6 +245,31 @@ export interface DecisionInboxItem {
   blocking?: boolean; at?: string;
 }
 
+/**
+ * One project as the cross-project overview serves it (docs/kanban.md phase 3a): counts only, so the page
+ * needs no follow-up call per project. A project with no board says so, and one whose board could not be
+ * read is marked unavailable rather than failing the page.
+ */
+export interface OverviewProject {
+  projectId: string; name: string; labels?: string[];
+  /** False for a project that has no board yet; its counts are absent. */
+  hasBoard?: boolean;
+  /** True when the board exists but could not be read. */
+  unavailable?: boolean;
+  version?: number; updatedAt?: string | null;
+  columns?: OverviewColumn[];
+  cards?: { total: number; open: number; archived: number } | null;
+  acceptance?: { met: number; total: number } | null;
+  blockingDecisions?: number;
+  lastActivity?: string | null;
+}
+
+/** A column of a project's board, as the overview counts it. */
+export interface OverviewColumn { id: string; title: string; position?: number; cardCount: number; archivedCount?: number }
+
+/** The whole overview, read in one request and rendered without any further calls. */
+export interface OverviewData { projects: OverviewProject[]; blockingDecisions?: number; agentsWorking?: number }
+
 export interface BoardDecisionOption { label: string; description?: string }
 export interface BoardDecision {
   id: string; question: string; context?: string | null; options?: BoardDecisionOption[];
@@ -536,6 +561,8 @@ export class Api {
     const suffix = params.toString();
     return this.call<DecisionInboxItem[]>('GET', `/decisions${suffix ? `?${suffix}` : ''}`);
   };
+  /** Every project's board as counts, in one read; the overview page makes no other calls. */
+  overview = () => this.call<OverviewData>('GET', '/overview');
   /** A column mutation answers with the whole board, archived cards only when the caller asks for them. */
   private boardColumnsPath = (projectId: string, includeArchived = false) =>
     `${this.boardPath(projectId)}/columns${includeArchived ? '?includeArchived=true' : ''}`;
