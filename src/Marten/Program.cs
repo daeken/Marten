@@ -1,4 +1,5 @@
 using Marten.Agents;
+using Marten.Board;
 using Marten.Models;
 using Marten.Models.Anthropic;
 using Marten.Models.OpenAI;
@@ -98,6 +99,7 @@ var childWatcher = new ChildProcessWatcher();
 var restart = new RestartDrain();
 var scriptTools = new ScriptToolSource(getManager);
 var mcp = new Marten.Mcp.McpHub(getManager);
+var boards = new BoardStore(getManager);
 using var artifacts = new Artifacts(home, Console.Error.WriteLine, ownedHome: artifactLease, useOwnedHomeOnly: true);
 var jevSettings = new JevSettings(home);
 var websiteReader = new WebPageReader();
@@ -132,7 +134,7 @@ var tools = new ToolRegistry()
 	.AddSource(scriptTools)
 	.AddSource(mcp);
 if(artifacts.Enabled) tools.Add(new PublishArtifactTool(getManager));
-var manager = managerRef = new AgentManager(home, config, backend, tools) { Launcher = new ProcessLauncher(), Mcp = mcp, Restart = restart, ArtifactStore = artifacts };
+var manager = managerRef = new AgentManager(home, config, backend, tools) { Launcher = new ProcessLauncher(), Mcp = mcp, Restart = restart, ArtifactStore = artifacts, Boards = boards };
 var hub = new EventHub();
 manager.Events += hub.Broadcast;
 var pairing = new DevicePairing(home);
@@ -372,6 +374,7 @@ api.MapGet("/agents/{id}/transcript", async (HttpContext ctx, string id, int? li
 }).AllowPaired();
 
 api.MapArtifacts(manager);
+api.MapBoard(manager);
 
 api.MapPost("/agents/{id}/messages", (string id, SendMessage req) => {
 	if(manager.Get(id) is not { } a) return Results.NotFound();
