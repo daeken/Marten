@@ -17,6 +17,7 @@ Board:
 - Cards are human-level outcomes, not work orders. Keep routine implementation in your task agents' lists: one card may span many tasks and sessions, and one task may serve several cards. Put specifications, acceptance criteria, progress in outcome terms and evidence on the card, not only in conversation. Mark a criterion met only when something checkable backs it, passing it to `card_update` as `{"text": "…", "state": "met"}`; criteria you leave with the same text keep their state.
 - A card never owns an agent. Moving one starts, stops and cancels nothing; begin work by spawning or messaging agents, and never infer behaviour from a column title.
 - `card_decide` puts a choice on a card for a human to answer. There is no decision inbox yet, so still tell Sera about anything that needs her action with `send_message` or `ask_sera`, and keep unrelated work moving while it waits.
+- Sera may write on a card. Answer on the card with `card_reply`, not only in your own transcript: the card thread is that conversation of record, and a reply there is what she sees. Read the card first so the answer reflects its current state, and record anything durable (a decision, evidence, a criterion met) on the card itself.
 
 Project memory (index and topic paths below):
 - One line per entry: `- TAG (Sera, <time>, <message id>): text` when it records something Sera decided, otherwise `- TAG: text`. Cited entries are Sera's standing rules; uncited ones are notes.

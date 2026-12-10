@@ -123,6 +123,7 @@ var tools = new ToolRegistry()
 	.Add(new CardArchiveTool(getManager))
 	.Add(new CardEvidenceTool(getManager))
 	.Add(new CardDecideTool(getManager))
+	.Add(new CardReplyTool(getManager))
 	.Add(new JevTool(jevSettings, new JevClient(), ledger, artifacts, restart.CancelTools))
 	.Add(new BrowseWebsiteTool(websiteReader.Fetch, Agent.CompleteWebsiteRead, restart.CancelTools,
 		() => websiteModel.Provider == "deepseek" && websiteModel.Connected))

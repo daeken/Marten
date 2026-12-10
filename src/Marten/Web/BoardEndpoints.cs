@@ -1,8 +1,10 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Marten.Agents;
 using Marten.Board;
 using Marten.Storage;
+using Marten.Tools;
 
 namespace Marten.Web;
 
@@ -92,6 +94,24 @@ internal static class BoardEndpoints {
 			return Results.Ok(card);
 		})).AllowPaired();
 
+		// ---- Card conversations ----
+
+		// No cursor is the newest page; after catches up live and before pages backwards. The UI appends from the event
+		// and fetches the window it needs, so the event carries only the seq.
+		routes.MapGet("/cards/{cardId}/messages", (string projectId, string cardId, int? after, int? limit, int? before) => Run(() => {
+			var page = Store(manager).Messages(projectId, cardId, after, limit, before);
+			return Results.Ok(new { messages = page.Messages, lastSeq = page.LastSeq, page.HasOlder });
+		})).AllowPaired();
+
+		// The appended message is the record; waking the orchestrator is best effort and never fails the request.
+		routes.MapPost("/cards/{cardId}/messages", (string projectId, string cardId, ThreadPost? body) => Run(() => {
+			var store = Store(manager);
+			var message = store.Append(projectId, cardId, ThreadRoles.Sera, Actor, body?.Text);
+			manager.Publish(new { type = "card-message", projectId, cardId, seq = message.Seq });
+			Wake(manager, store, projectId, cardId);
+			return Results.Ok(message);
+		})).AllowPaired();
+
 		routes.MapGet("/history", (string projectId, string? card, int? limit, int? before) => Run(() => {
 			var page = Store(manager).History(projectId, card, limit ?? 50, before);
 			return Results.Ok(new { entries = page.Entries.Select(HistoryItem).ToList(), page.HasOlder });
@@ -173,6 +193,42 @@ internal static class BoardEndpoints {
 		BoardVersionConflict conflict => Results.Json(new { error = "board-version", version = conflict.Version }, statusCode: StatusCodes.Status409Conflict),
 		_ => throw e,
 	};
+
+	/// <summary>How many earlier messages a wake quotes, and how much of each.</summary>
+	const int WakeMessages = 3, WakeChars = 400;
+
+	/// <summary>
+	/// Tell the project's orchestrator that Sera wrote on a card: one queued message naming the card, its column,
+	/// its acceptance counts and the last few messages. A missing, paused or closed orchestrator is not an error:
+	/// the appended message stays the record, and the next read or answer sees it.
+	/// </summary>
+	static void Wake(AgentManager manager, BoardStore store, string projectId, string cardId) {
+		try {
+			if(manager.GetProject(projectId)?.Info.OrchestratorId is not { } orchestratorId || manager.Get(orchestratorId) is not { } orchestrator) return;
+			// A closed orchestrator stays closed rather than being reopened by a card message.
+			if(orchestrator.Info.Closed) return;
+			orchestrator.Send(new Inbound("Sera", WakeText(store, projectId, cardId), SendMode.Queued, "card-message"));
+		} catch(BoardException) {
+			// Chat must not fail because the board's files could not be read for the wake.
+		}
+	}
+
+	static string WakeText(BoardStore store, string projectId, string cardId) {
+		var board = store.Read(projectId, includeArchived: true);
+		var card = board.Cards.FirstOrDefault(c => c.Id == cardId) ?? throw new BoardNotFoundException($"Unknown card {cardId}.");
+		var column = board.Columns.FirstOrDefault(c => c.Id == card.ColumnId)?.Title ?? card.ColumnId;
+		var met = card.Acceptance.Count(a => string.Equals(a.State, BoardStates.Met, StringComparison.OrdinalIgnoreCase));
+		var text = new StringBuilder();
+		text.Append($"Sera wrote on card {card.Id} \"{BoardScope.OneLine(card.Title)}\" in {column}");
+		if(card.Acceptance.Count > 0) text.Append($" ({met}/{card.Acceptance.Count} acceptance met)");
+		if(card.Archived) text.Append(" (archived)");
+		text.Append(":\n");
+		foreach(var message in store.Messages(projectId, cardId, null, WakeMessages).Messages)
+			text.Append($"- {message.Author}: {BoardScope.Clip(BoardScope.OneLine(message.Text), WakeChars)}\n");
+		text.Append($"Reply on the card with card_reply (cardId {card.Id}, text …): that thread is the conversation of record, so keep it about this card. ");
+		text.Append("Delegate by spawning a task agent with the card as its brief if that is the right shape.");
+		return text.ToString();
+	}
 
 	static void Publish(AgentManager manager, BoardStore store, string projectId) =>
 		manager.Publish(new { type = "board", projectId, version = store.Version(projectId) });

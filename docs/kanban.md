@@ -166,8 +166,36 @@ First-class project view beside conversations:
 - Empty board is a valid state and must look intentional: the five default columns and an
   invitation to add the first card.
 
-No conversation UI in phase 1: card conversations, the decision inbox and the cross-project
-overview are phase 2 and will build on the same card records.
+Phase 1 ships no conversation UI: card conversations, the decision inbox and the cross-project
+overview are phase 2 and build on the same card records.
+
+## Phase 2a: card conversations
+
+A card thread is a conversation attached to one card, stored apart from `board.json` so chat never
+bumps the board version:
+
+```
+board/cards/<cardId>/conversation.jsonl   append-only, one object per line
+{ "seq": 7, "at": "…", "role": "sera" | "agent", "author": "Orchestrator (orch-…)", "text": "…" }
+```
+
+- `GET /api/projects/{projectId}/board/cards/{cardId}/messages?after=<seq>&limit=` returns
+  `{messages, lastSeq}`; `limit` defaults to 50, max 200. Operator/paired only, `no-store`, same
+  404/400 mapping as the rest of the board.
+- `POST …/cards/{cardId}/messages` `{text}` appends a `sera` message (max 8 KiB, trimmed, empty
+  refused) and then delivers one queued message to the project's orchestrator naming the card, so
+  it can answer or delegate. Delivery is best effort: the appended message is the record even if the
+  orchestrator is paused or closed, and the next answer or a later read sees it.
+- `card_reply` appends an `agent` message as the calling agent. The thread is the conversation of
+  record; the orchestrator's own transcript stays its own.
+- One event per message: `{type:"card-message", projectId, cardId, seq}`. The UI appends without a
+  refetch and loads older pages on demand.
+- Answering is the project orchestrator's job by default. It may delegate to a task agent it
+  spawns with the card as its brief, which is the existing mechanism; no card owns an agent and no
+  per-card orchestrator is created.
+- A thread is never deleted with the card: archiving keeps it readable through the same routes.
+- Bounded context: a wake names the card, its column, its acceptance counts and the last few
+  messages, not the whole board or the card's history.
 
 ## Phase plan
 
