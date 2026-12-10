@@ -7,6 +7,16 @@ import { AgentMessage, AgentSummary, Api, Backend, BackupStatus, Entry, Notebook
 import { ProcessPanels } from './ProcessPanels';
 import { ArtifactCards } from './ArtifactCards';
 import { Composer, ComposerDrafts } from './Composer';
+import { Board } from './Board';
+import { CardDetail } from './CardDetail';
+
+/** "board:<projectId>" or "card:<projectId>:<cardId>"; project ids never contain a colon. */
+function boardSelection(id: string | null): { projectId: string; cardId: string | null } | null {
+  const board = /^board:([^:]+)$/.exec(id ?? '');
+  if (board) return { projectId: board[1], cardId: null };
+  const card = /^card:([^:]+):(.+)$/.exec(id ?? '');
+  return card ? { projectId: card[1], cardId: card[2] } : null;
+}
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 
@@ -51,6 +61,8 @@ export function App() {
   /** Bumped on task and memory events so open panels refetch. */
   const [tick, setTick] = useState(0);
   const [pendingTick, setPendingTick] = useState(0);
+  /** Newest board version seen per project, so an open board refreshes only forwards. */
+  const [boardVersions, setBoardVersions] = useState<Record<string, number>>({});
   const [drafts] = useState(() => new ComposerDrafts());
   /** Changes whenever a backend connects or disconnects, so the model list refetches. */
   const connected = status ? [status.auth.connected, ...status.backends.map(b => b.connected)].map(Number).join('') : '';
@@ -149,6 +161,9 @@ export function App() {
           setTick(t => t + 1);
           refresh();
           break;
+        case 'board':
+          setBoardVersions(v => (v[e.projectId] ?? 0) >= e.version ? v : { ...v, [e.projectId]: e.version });
+          break;
       }
     };
     return api.events(onEvent, () => {
@@ -169,6 +184,7 @@ export function App() {
 
   const agent = status.agents.find(a => a.id === selected) ?? null;
   const project = agent ? status.projects.find(p => p.id === agent.projectId) : undefined;
+  const boardSel = boardSelection(selected);
   let main;
   if (agent)
     main = <><AgentView key={agent.id} api={api} agent={agent} pendingTick={pendingTick} drafts={drafts} project={project} agents={status.agents} models={models} tick={tick} defaultModel={status.config.model ?? status.config.defaultModel ?? models[0]} defaultEffort={status.config.effort} onChange={refresh} onSelect={setSelected} entries={tail?.id === agent.id ? tail.entries : undefined} hasOlder={tail?.id === agent.id && tail.hasOlder} streaming={streaming[agent.id] ?? ''} runningCall={running[agent.id]} />{tailError?.id === agent.id && <div role="alert" className="banner">Couldn’t load the transcript: {tailError.message} <button onClick={() => loadTranscript(agent.id)}>Retry</button></div>}</>;
@@ -180,6 +196,15 @@ export function App() {
     main = <MessagesView api={api} status={status} tick={tick} onSelect={setSelected} />;
   else if (selected?.startsWith('memory:'))
     main = <MemoryView api={api} project={status.projects.find(p => p.id === selected.slice(7))} agents={status.agents} tick={tick} />;
+  else if (boardSel) {
+    const boardProject = status.projects.find(p => p.id === boardSel.projectId);
+    main = !boardProject
+      ? <div className="empty">No such project.</div>
+      : <BoardPage key={boardProject.id} api={api} project={boardProject} cardId={boardSel.cardId}
+          version={boardVersions[boardProject.id] ?? 0} agents={status.agents}
+          onOpenCard={id => setSelected(`card:${boardProject.id}:${id}`)}
+          onBack={() => setSelected(`board:${boardProject.id}`)} />;
+  }
   else if (selected === 'new:project')
     main = <NewProject api={api} onCreated={id => { refresh(); setSelected(id); }} />;
   else
@@ -187,7 +212,8 @@ export function App() {
 
   const select = (id: string) => { setSelected(id); setNavOpen(false); };
   const title = agent?.name ?? (selected === 'inbox' ? 'Inbox' : selected === 'messages' ? 'Messages' : selected === 'processes' ? 'Background processes'
-    : selected?.startsWith('memory:') ? 'Memory' : selected === 'new:project' ? 'New project' : 'Marten');
+    : selected?.startsWith('memory:') ? 'Memory' : boardSel ? (boardSel.cardId ? 'Card' : 'Board')
+    : selected === 'new:project' ? 'New project' : 'Marten');
   return (
     <div className={`shell ${navOpen ? 'nav-open' : ''}`}>
       <div className="mobilebar">
@@ -199,6 +225,22 @@ export function App() {
       <main className="main">
         {main}
       </main>
+    </div>
+  );
+}
+
+/** Board and card detail side by side on desktop; the stylesheet shows one at a time on a phone. */
+function BoardPage({ api, project, cardId, version, agents, onOpenCard, onBack }: {
+  api: Api; project: Project; cardId: string | null; version: number; agents: AgentSummary[];
+  onOpenCard: (cardId: string) => void; onBack: () => void;
+}) {
+  // Card mutations already broadcast a board event; this also refreshes when a server predates it.
+  const [tick, setTick] = useState(0);
+  return (
+    <div className={`board-page ${cardId ? 'has-detail' : ''}`}>
+      <Board api={api} project={project} version={version} refreshTick={tick} onOpenCard={onOpenCard} />
+      {cardId && <CardDetail api={api} project={project} cardId={cardId} version={version} agents={agents}
+        onBack={onBack} onOpenCard={onOpenCard} onChanged={() => setTick(t => t + 1)} />}
     </div>
   );
 }
@@ -314,7 +356,8 @@ function Sidebar({ api, status, selected, onSelect, onChange }: {
           const orch = members.filter(a => a.kind === 'orchestrator');
           const tasks = members.filter(a => a.kind === 'task');
           const collapsed = collapsedProjects.has(p.id);
-          const containsSelection = members.some(a => a.id === selected);
+          const containsSelection = members.some(a => a.id === selected)
+            || selected === `board:${p.id}` || !!selected?.startsWith(`card:${p.id}:`);
           return (
             <div key={p.id} className="project">
               <div className="project-head">
@@ -326,6 +369,8 @@ function Sidebar({ api, status, selected, onSelect, onChange }: {
                 </button>
                 <button className="link small" title={p.paused ? 'Resume this project' : 'Pause every agent in this project'}
                   onClick={() => api.pauseProject(p.id, !p.paused).then(onChange)}>{p.paused ? 'Resume' : 'Pause'}</button>
+                <button className={`link small ${selected === `board:${p.id}` || selected?.startsWith(`card:${p.id}:`) ? 'on' : ''}`}
+                  title="Open this project's card board" onClick={() => onSelect(`board:${p.id}`)}>Board</button>
                 <button className={`link small ${selected === `memory:${p.id}` ? 'on' : ''}`} onClick={() => onSelect(`memory:${p.id}`)}>Memory</button>
               </div>
               <div className="project-members" id={`project-members-${p.id}`} hidden={collapsed}>
