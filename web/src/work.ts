@@ -1,5 +1,7 @@
 /** Work items and evidence: how a card's kinds and targets read to a person. */
 
+import type { AgentSummary, AgentWorkStatus, Status } from './api';
+
 /** The kinds the board records (docs/kanban.md phase 2b). */
 export const WORK_KINDS = ['task', 'session', 'agent', 'commit', 'pr', 'url'] as const;
 
@@ -17,6 +19,8 @@ export interface WorkLike {
   /** The live title of the task this item names, resolved by the board when it serves the card. */
   taskTitle?: string | null;
   at?: string;
+  /** Live state of the agent this item names, resolved when the card is served (phase 2d). */
+  agentStatus?: AgentWorkStatus | null;
 }
 
 export function workKind(item: WorkLike): string {
@@ -63,6 +67,38 @@ export function workLabel(item: WorkLike, nameOf: (id: string) => string = id =>
     case 'url': return urlLabel(target);
     default: return target ? `${kind} ${target}` : kind;
   }
+}
+
+/** How each live status reads, in one place for the agent list and the cards that name an agent. */
+export const AGENT_STATUS_LABELS: Record<Status, string> = {
+  idle: 'Idle', running: 'Working', waiting_for_quota: 'Waiting for quota', waiting_for_network: 'Waiting for network',
+  waiting_for_slot: 'Waiting for slot', paused: 'Paused', error: 'Error',
+};
+
+/** What a work row shows about the agent serving it: a status word, its status line, and what it is on. */
+export interface WorkAgentStatus { status: Status; label: string; detail?: string; task?: string }
+
+/**
+ * The live status one work item carries, or nothing at all. Phase 2d serves `agentStatus` only on items
+ * that name an agent — an unknown, deleted or closed agent has none, so nothing is rendered rather than
+ * an empty badge. A status this build does not know is treated the same way.
+ */
+export function workAgentStatus(item: WorkLike, agents: AgentSummary[] = []): WorkAgentStatus | null {
+  const served = item.agentStatus;
+  const status = served?.status;
+  if (!served || !status) return null;
+  if (workKind(item) !== 'agent' && !item.agentId?.trim()) return null;
+  const label = (AGENT_STATUS_LABELS as Record<string, string | undefined>)[status];
+  if (!label) return null;
+  const id = item.agentId?.trim() || (workKind(item) === 'agent' ? workTarget(item) : '');
+  // A closed agent is still in the roster, but it is not working: the contract asks for silence.
+  if (agents.find(agent => agent.id === id)?.closed) return null;
+  return {
+    status,
+    label,
+    detail: served.detail?.trim() || undefined,
+    task: served.task?.trim() || undefined,
+  };
 }
 
 /**

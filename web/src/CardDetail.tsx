@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { AgentSummary, Api, ApiError, BoardAcceptance, BoardCard, BoardCardDetail, BoardCardPatch, BoardData, BoardDecision, BoardWorkAdd, isConflict, Project } from './api';
 import { isAcceptanceMet } from './Board';
 import { CardThread } from './CardThread';
-import { AUTOMATIC_EVIDENCE_TITLE, isAutomaticEvidence, WORK_KINDS, workKind, workLabel, workTarget, workTitle } from './work';
+import { AUTOMATIC_EVIDENCE_TITLE, isAutomaticEvidence, WORK_KINDS, workAgentStatus, workKind, workLabel, workTarget, workTitle } from './work';
 
 const time = (iso?: string) => iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 
@@ -544,6 +544,8 @@ function WorkSection({ work, agents, busy, onAttach, onDetach }: {
       <ul className="card-work">
         {work.map((item, i) => {
           const kind = workKind(item), target = workTarget(item), label = workLabel(item, name), note = workTitle(item);
+          // Phase 2d: what the agent serving this row is doing now, straight from the served card.
+          const status = workAgentStatus(item, agents);
           // A phase 1 row never carried a kind or target the board could match, so only rows the
           // store actually addresses can be detached.
           const addressed = Boolean(item.kind?.trim()) && Boolean(target);
@@ -556,6 +558,14 @@ function WorkSection({ work, agents, busy, onAttach, onDetach }: {
                   title="Remove this work item from the card; the task or session itself is untouched"
                   onClick={() => void onDetach({ kind, target })}>Detach</button>}
               </div>
+              {status && (
+                <div className={`card-work-status ${status.status}`}>
+                  <span className={`dot ${status.status}`} aria-hidden="true" />
+                  <span className="card-work-state">{status.label}</span>
+                  {status.detail && <span className="muted">— {status.detail}</span>}
+                  {status.task && <span className="muted">on {status.task}</span>}
+                </div>
+              )}
               {note && <div className="small">{note}</div>}
               {item.at && <div className="muted small">{time(item.at)}</div>}
             </li>
