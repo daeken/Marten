@@ -162,6 +162,7 @@ test('the shell counts open decisions, drops a row on decision-answered and empt
   globalThis.fetch = async (path, options = {}) => {
     if (path === '/api/status') return Response.json(status);
     if (path === '/api/decisions') return Response.json(decisions);
+    if (path === '/api/overview') return Response.json({ projects: [], blockingDecisions: 0, agentsWorking: 0 });
     if (path === '/api/inbox') return Response.json([]);
     if (path === '/api/pair/devices') return Response.json({ enabled: false, requiresTailscaleEnrollment: false, devices: [] });
     return Response.json({});

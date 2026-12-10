@@ -1,8 +1,8 @@
 # Kanban-driven development
 
-Status: phase 1 design, 2026-12-06. Implementation contract for the board, its API, its agent
-tools and the web UI. SPEC.md carries the durable rules; this file carries the wire shapes and
-file layout the three workstreams code against.
+Status: phases 1, 2a, 2b, 2c and 2d shipped; phase 3 begins with the project overview. Implementation
+contract for the board, its API, its agent tools and the web UI. SPEC.md carries the durable rules;
+this file carries the wire shapes and file layout the workstreams code against.
 
 ## What a board is
 
@@ -168,6 +168,25 @@ First-class project view beside conversations:
 
 Phase 1 ships no conversation UI: card conversations, the decision inbox and the cross-project
 overview are phase 2 and build on the same card records.
+
+## Phase 3a: the cross-project overview
+
+One page answers "where does everything stand, and what is waiting on me" without opening projects.
+
+- `GET /api/overview` (operator or paired only, `no-store`, read-only) returns, for every project that
+  has a board: `{projectId, name, labels, version, updatedAt, columns: [{id, title, position, cardCount,
+  archivedCount}], cards: {total, open, archived}, acceptance: {met, total}, blockingDecisions,
+  lastActivity}` and, at the top level, `{projects, blockingDecisions, agentsWorking}`. A project with
+  no board is reported with `hasBoard: false` and no counts, and one whose board cannot be read is
+  reported as unavailable rather than failing the page.
+- Bounded work: the overview reads board summaries only, never full cards, and never writes a board,
+  bumps a version or creates a board file. A limit on projects keeps the response small; the shape
+  carries counts so the page needs no per-project follow-up.
+- The page shows each project as a card: its columns as compact counts, acceptance progress, how many
+  decisions are blocking, and how recently anything moved. Clicking through opens that project's
+  board. A project with nothing waiting must still say what it is doing rather than looking empty.
+- The overview grants nothing: every action it offers is a plain navigation into an existing board or
+  the decision inbox.
 
 ## Phase 2d: execution state on the card, and control that asks
 
