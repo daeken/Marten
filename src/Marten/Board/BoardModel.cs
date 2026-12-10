@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Marten.Agents;
 
 namespace Marten.Board;
 
@@ -190,7 +191,24 @@ public sealed record WorkItem {
 	/// item naming an unknown agent or a deleted task simply has none.
 	/// </summary>
 	public string? TaskTitle { get; init; }
+	/// <summary>
+	/// The agent this item names as it is right now, filled in by the board when it serves the card and never stored, so
+	/// an item naming an unknown or closed agent simply has none.
+	/// </summary>
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+	public AgentStatusView? AgentStatus { get; init; }
 	public DateTimeOffset At { get; init; }
+}
+
+/// <summary>
+/// One work item's agent, as the card serves it: its live status, its status line if it has one, and the title of the task
+/// it is on now, if any. Read-only and derived; the board never stores it.
+/// </summary>
+public sealed record AgentStatusView {
+	public AgentStatus Status { get; init; }
+	public string? Detail { get; init; }
+	/// <summary>The first open task on the agent's list, which is the one it is on; null when it has none.</summary>
+	public string? Task { get; init; }
 }
 
 /// <summary>

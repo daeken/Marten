@@ -27,7 +27,7 @@ internal static class BoardEndpoints {
 			var store = Store(manager);
 			if(store.Card(projectId, cardId) is not { } card) return Results.NotFound();
 			// The full card carries its own recent history, as the contract's "full card + history".
-			var node = JsonSerializer.SerializeToNode(store.WithWorkTitles(card), JsonIO.Options)!.AsObject();
+			var node = JsonSerializer.SerializeToNode(store.WithLiveWork(card), JsonIO.Options)!.AsObject();
 			var page = store.History(projectId, cardId, CardHistory, null);
 			node["history"] = JsonSerializer.SerializeToNode(page.Entries.Select(HistoryItem).ToList(), JsonIO.Options);
 			return Results.Json(node);
@@ -37,7 +37,7 @@ internal static class BoardEndpoints {
 			var store = Store(manager);
 			var card = store.CreateCard(projectId, create, Actor);
 			Publish(manager, store, projectId);
-			return Results.Created($"/api/projects/{projectId}/board/cards/{card.Id}", store.WithWorkTitles(card));
+			return Results.Created($"/api/projects/{projectId}/board/cards/{card.Id}", store.WithLiveWork(card));
 		})).AllowPaired();
 
 		routes.MapPatch("/cards/{cardId}", (string projectId, string cardId, JsonObject body) => Run(() => {
@@ -309,8 +309,11 @@ internal static class BoardEndpoints {
 		return new { board.Version, board.Columns, cards };
 	}
 
-	/// <summary>A full card as the board serves it: work items naming a task carry its title, resolved on the way out.</summary>
-	static IResult Card(BoardStore store, BoardCard card) => Results.Ok(store.WithWorkTitles(card));
+	/// <summary>
+	/// A full card as the board serves it: work items carry the title of the task they name and the live status of the
+	/// agent they name, both resolved on the way out and neither stored.
+	/// </summary>
+	static IResult Card(BoardStore store, BoardCard card) => Results.Ok(store.WithLiveWork(card));
 
 	static object Summary(BoardCard card) => new {
 		card.Id, card.ColumnId, card.Position, card.Title, card.Priority, card.Labels,

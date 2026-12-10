@@ -354,6 +354,11 @@ button.on { border-color: var(--accent); }
 .card-work-target { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
 .card-work .card-work-detach { margin-left: auto; flex: none; padding: 0; color: var(--muted); font-size: 12px; }
 .card-work .card-work-detach:hover:not(:disabled) { color: var(--bad); }
+.card-work-status { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
+.card-work-status .dot { align-self: center; }
+.card-work-state { font-weight: 600; }
+.card-work-status.error .card-work-state { color: var(--bad); }
+.card-work-status .muted { overflow-wrap: anywhere; }
 .card-evidence .tag.auto { color: var(--ok); border-color: var(--ok); font-size: 10.5px; text-transform: uppercase; letter-spacing: .03em; }
 .card-form select {
   font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px;
@@ -415,6 +420,11 @@ button.on { border-color: var(--accent); }
 .card-msg-author { min-width: 0; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
 .card-msg-meta span:last-child { flex: none; white-space: nowrap; }
 .card-msg-text { font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.card-controls { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.card-controls .row { display: flex; flex-wrap: wrap; gap: 6px; }
+/* A control that wraps to its own line fills it, so the row reads as a deliberate block of actions. */
+.card-controls .row button { flex: 1 1 auto; }
+.card-controls .banner { margin: 0; }
 .card-thread-composer { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .card-thread-composer textarea { margin-top: 0; }
 .card-thread-composer .row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }

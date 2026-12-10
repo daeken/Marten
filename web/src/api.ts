@@ -253,6 +253,13 @@ export interface BoardDecision {
   answer?: string | null; at?: string;
 }
 /**
+ * An agent's live state as a card sees it (docs/kanban.md phase 2d): its status, its status line
+ * when it has one, and the title of the task it is on now. Resolved when the card is served, never
+ * stored on the board; a work item naming an unknown or deleted agent carries none.
+ */
+export interface AgentWorkStatus { status: Status; detail?: string | null; task?: string | null }
+
+/**
  * A card's work item. Phase 2b records `{kind, target, title}`; a phase 1 board still holds
  * `{agentId, task, note}`, and `work.ts` reads both.
  */
@@ -264,6 +271,8 @@ export interface BoardWork {
   task?: string | null;
   note?: string | null;
   at?: string;
+  /** Live state of the agent this item names, when the card is served (phase 2d). */
+  agentStatus?: AgentWorkStatus | null;
 }
 export interface BoardWorkAdd { kind: string; target: string; title?: string | null }
 
