@@ -349,6 +349,16 @@ button.on { border-color: var(--accent); }
 .acceptance-text { flex: 1; }
 .card-progress { margin: 0; font-size: 13px; }
 .card-evidence, .card-work, .card-links, .card-history { list-style: none; padding: 0; margin: 0 0 8px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.card-work-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.card-work .tag { margin-left: 0; flex: none; }
+.card-work-target { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.card-work .card-work-detach { margin-left: auto; flex: none; padding: 0; color: var(--muted); font-size: 12px; }
+.card-work .card-work-detach:hover:not(:disabled) { color: var(--bad); }
+.card-evidence .tag.auto { color: var(--ok); border-color: var(--ok); font-size: 10.5px; text-transform: uppercase; letter-spacing: .03em; }
+.card-form select {
+  font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px;
+  flex: none; width: auto; max-width: 45%;
+}
 .card-evidence code, .card-links code { overflow-wrap: anywhere; }
 .card-evidence .tag, .card-links .tag { margin-left: 0; }
 .card-history li { font-size: 12.5px; }

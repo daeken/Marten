@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { AgentSummary, Api, ApiError, BoardAcceptance, BoardCard, BoardCardDetail, BoardCardPatch, BoardData, BoardDecision, isConflict, Project } from './api';
+import { AgentSummary, Api, ApiError, BoardAcceptance, BoardCard, BoardCardDetail, BoardCardPatch, BoardData, BoardDecision, BoardWorkAdd, isConflict, Project } from './api';
 import { isAcceptanceMet } from './Board';
 import { CardThread } from './CardThread';
+import { AUTOMATIC_EVIDENCE_TITLE, isAutomaticEvidence, WORK_KINDS, workKind, workLabel, workTarget, workTitle } from './work';
 
 const time = (iso?: string) => iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 
@@ -205,7 +206,7 @@ export function CardDetail({ api, project, cardId, version, agents = [], message
     } finally { setBusy(false); }
   };
 
-  const attachWork = async (work: { agentId: string; task?: string | null; note?: string | null }) => {
+  const attachWork = async (work: BoardWorkAdd) => {
     if (!card) return false;
     setBusy(true); setError(null); setNotice(null);
     try {
@@ -214,6 +215,19 @@ export function CardDetail({ api, project, cardId, version, agents = [], message
       return true;
     } catch (e) {
       await explain(e, 'Could not attach the work');
+      return false;
+    } finally { setBusy(false); }
+  };
+
+  const detachWork = async (work: { kind: string; target: string }) => {
+    if (!card) return false;
+    setBusy(true); setError(null); setNotice(null);
+    try {
+      applyCard(await api.detachWork(project.id, card.id, work));
+      void load(true);
+      return true;
+    } catch (e) {
+      await explain(e, 'Could not detach the work item');
       return false;
     } finally { setBusy(false); }
   };
@@ -335,7 +349,7 @@ export function CardDetail({ api, project, cardId, version, agents = [], message
 
         <EvidenceSection evidence={card.evidence ?? []} busy={busy} onAdd={addEvidence} />
         <DecisionsSection decisions={card.decisions ?? []} busy={busy} onAsk={askDecision} onAnswer={answerDecision} />
-        <WorkSection work={card.work ?? []} agents={agents} busy={busy} onAttach={attachWork} />
+        <WorkSection work={card.work ?? []} agents={agents} busy={busy} onAttach={attachWork} onDetach={detachWork} />
 
         <Section title="Dependencies and links" count={(card.dependencies?.length ?? 0) + (card.links?.length ?? 0)}>
           <ul className="card-links">
@@ -390,7 +404,10 @@ function EvidenceSection({ evidence, busy, onAdd }: {
       <ul className="card-evidence">
         {evidence.map((item, i) => (
           <li key={item.id ?? i}>
-            <span className="tag">{item.kind}</span> <code>{item.target}</code>
+            <span className="tag">{item.kind}</span>{' '}
+            {isAutomaticEvidence(item) &&
+              <span className="tag auto" title={AUTOMATIC_EVIDENCE_TITLE}>automatic</span>}{' '}
+            <code>{item.target}</code>
             {item.summary && <div className="small">{item.summary}</div>}
             <div className="muted small">{item.by ?? ''}{item.at ? ` · ${time(item.at)}` : ''}</div>
           </li>
@@ -502,35 +519,60 @@ function DecisionsSection({ decisions, busy, onAsk, onAnswer }: {
   );
 }
 
-function WorkSection({ work, agents, busy, onAttach }: {
+/** What each kind of target looks like, so the attach form says what it wants. */
+const WORK_PLACEHOLDERS: Record<string, string> = {
+  task: 'task number, e.g. 12', session: 'session id', agent: 'agent id', commit: 'commit sha', pr: 'PR number', url: 'https://…',
+};
+
+function WorkSection({ work, agents, busy, onAttach, onDetach }: {
   work: NonNullable<BoardCard['work']>; agents: AgentSummary[]; busy: boolean;
-  onAttach: (work: { agentId: string; task?: string | null; note?: string | null }) => Promise<boolean>;
+  onAttach: (work: BoardWorkAdd) => Promise<boolean>;
+  onDetach: (work: { kind: string; target: string }) => Promise<boolean>;
 }) {
-  const [form, setForm] = useState({ agentId: '', task: '', note: '' });
+  const [form, setForm] = useState({ kind: 'task', target: '', title: '' });
   const name = (id: string) => agents.find(a => a.id === id)?.name ?? id;
+  // The datalist keeps suggesting agents, and now also offers the ones this card already names.
+  const known = [...new Set([...agents.map(a => a.id), ...work.filter(w => workKind(w) === 'agent').map(w => workTarget(w)).filter(Boolean)])];
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.agentId.trim()) return;
-    if (await onAttach({ agentId: form.agentId.trim(), task: form.task.trim() || null, note: form.note.trim() || null })) setForm({ agentId: '', task: '', note: '' });
+    if (!form.kind.trim() || !form.target.trim()) return;
+    if (await onAttach({ kind: form.kind.trim(), target: form.target.trim(), title: form.title.trim() || null })) setForm({ ...form, target: '', title: '' });
   };
   return (
     <Section title="Work items" count={work.length}>
       {work.length === 0 && <p className="muted small">No agent work attached yet.</p>}
       <ul className="card-work">
-        {work.map((item, i) => (
-          <li key={`${item.agentId}-${i}`}>
-            <strong>{name(item.agentId)}</strong>{item.task ? ` · ${item.task}` : ''}
-            {item.note && <div className="small">{item.note}</div>}
-            <div className="muted small">{time(item.at)}</div>
-          </li>
-        ))}
+        {work.map((item, i) => {
+          const kind = workKind(item), target = workTarget(item), label = workLabel(item, name), note = workTitle(item);
+          // A phase 1 row never carried a kind or target the board could match, so only rows the
+          // store actually addresses can be detached.
+          const addressed = Boolean(item.kind?.trim()) && Boolean(target);
+          return (
+            <li key={`${kind}-${target || i}`}>
+              <div className="card-work-head">
+                <span className="tag work-kind">{kind}</span>
+                <span className="card-work-target" title={target || label}>{label}</span>
+                {addressed && <button className="link small card-work-detach" disabled={busy} aria-label={`Detach ${label}`}
+                  title="Remove this work item from the card; the task or session itself is untouched"
+                  onClick={() => void onDetach({ kind, target })}>Detach</button>}
+              </div>
+              {note && <div className="small">{note}</div>}
+              {item.at && <div className="muted small">{time(item.at)}</div>}
+            </li>
+          );
+        })}
       </ul>
       <form className="card-form" onSubmit={submit}>
-        <input value={form.agentId} list="card-detail-agents" placeholder="agent id" aria-label="Agent id" onChange={e => setForm({ ...form, agentId: e.target.value })} />
-        <datalist id="card-detail-agents">{[...new Set([...agents.map(a => a.id), ...work.map(w => w.agentId)])].map(id => <option key={id} value={id}>{name(id)}</option>)}</datalist>
-        <input value={form.task} placeholder="task (optional)" aria-label="Task" onChange={e => setForm({ ...form, task: e.target.value })} />
-        <input value={form.note} placeholder="note (optional)" aria-label="Work note" onChange={e => setForm({ ...form, note: e.target.value })} />
-        <button type="submit" className="small" disabled={busy || !form.agentId.trim()}>Attach work</button>
+        <div className="row">
+          <select value={form.kind} aria-label="Work kind" onChange={e => setForm({ ...form, kind: e.target.value })}>
+            {WORK_KINDS.map(kind => <option key={kind} value={kind}>{kind}</option>)}
+          </select>
+          <input value={form.target} list="card-detail-agents" placeholder={WORK_PLACEHOLDERS[form.kind] ?? 'target'}
+            aria-label="Work target" onChange={e => setForm({ ...form, target: e.target.value })} />
+        </div>
+        <datalist id="card-detail-agents">{known.map(id => <option key={id} value={id}>{name(id)}</option>)}</datalist>
+        <input value={form.title} placeholder="title (optional)" aria-label="Work title" onChange={e => setForm({ ...form, title: e.target.value })} />
+        <button type="submit" className="small" disabled={busy || !form.target.trim()}>Attach work</button>
       </form>
     </Section>
   );

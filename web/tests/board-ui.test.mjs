@@ -188,6 +188,9 @@ test('card detail renders markdown, saves with the loaded updatedAt and surfaces
   assert.match(main.textContent, /Which filesystem layout\?/);
   assert.match(main.textContent, /design note/);
   assert.match(main.textContent, /Sera updated the card/);
+  assert.match(main.textContent, /Task 3/, 'a phase 1 work item still reads');
+  assert.equal(main.querySelector('.card-work .card-work-detach'), null,
+    'a phase 1 row carries no kind or target the board could match, so it offers no detach');
 
   await click(button('Edit'));
   await until(() => main.querySelector('textarea[aria-label="Description"]'));
@@ -198,6 +201,75 @@ test('card detail renders markdown, saves with the loaded updatedAt and surfaces
   assert.equal(patched.expectedUpdatedAt, '2026-12-06T10:00:00Z');
   await until(() => reads > 1);
   assert.match(main.textContent, /newer version has been loaded/);
+});
+
+test('work items read by kind, detach with their target, and mechanical evidence is marked', async t => {
+  let card = full({
+    evidence: [
+      { id: 'ev-1', kind: 'commit', target: 'abcdef1234567890', summary: 'first cut', at: '2026-12-06T09:00:00Z', by: 'task-1' },
+      { id: 'ev-2', kind: 'test', target: 'npm test', summary: 'board-ui task #4 passed', at: '2026-12-06T09:30:00Z', by: 'marten' },
+    ],
+    work: [
+      { kind: 'task', target: '12', title: 'mount work', at: '2026-12-06T09:00:00Z' },
+      { kind: 'agent', target: 'task-1', at: '2026-12-06T09:00:00Z' },
+      { kind: 'commit', target: 'abcdef1234567890', at: '2026-12-06T09:00:00Z' },
+      { kind: 'pr', target: '85', at: '2026-12-06T09:00:00Z' },
+      { kind: 'url', target: 'https://github.com/daeken/Marten/pull/85', at: '2026-12-06T09:00:00Z' },
+      { kind: 'session', target: 'ses-42', at: '2026-12-06T09:00:00Z' },
+    ],
+  });
+  const calls = serve((path, options) => {
+    if (path === '/api/projects/p-1/board/cards/c-1' && options.method === 'GET') return Response.json(card);
+    if (path === '/api/projects/p-1/board/cards/c-1/work') {
+      const body = calls.at(-1).body;
+      card = body.detach
+        ? full({ work: card.work.filter(w => !(w.kind === body.kind && w.target === body.target)) })
+        : full({ work: [...card.work, { kind: body.kind, target: body.target, title: body.title, at: '2026-12-06T10:30:00Z' }] });
+      return Response.json(card);
+    }
+    if (boardRead(path)) return Response.json({ version: 2, columns, cards: [summary()] });
+    throw new Error(`unexpected request ${path}`);
+  });
+  const agents = [{ id: 'task-1', name: 'board-ui', kind: 'task', created: '', workingDirectory: '', status: 'idle', pending: 0, abandonedRunspaces: [] }];
+  const { render } = mount(t, createElement(CardDetail, { api: new Api('t'), project, cardId: 'c-1', version: 0, agents, onBack: () => {} }));
+  await render();
+  await until(() => main.querySelectorAll('.card-work li').length === 6);
+
+  const rows = () => [...main.querySelectorAll('.card-work li')];
+  assert.deepEqual(rows().map(li => li.querySelector('.tag').textContent), ['task', 'agent', 'commit', 'pr', 'url', 'session']);
+  assert.deepEqual(rows().map(li => li.querySelector('.card-work-target').textContent),
+    ['Task 12', 'board-ui', 'abcdef1', 'PR #85', 'github.com/daeken/Marten/pull/85', 'Session ses-42']);
+  assert.match(rows()[0].textContent, /mount work/);
+
+  // Only the mechanical kind carries the marker, and it says what it means.
+  const marked = [...main.querySelectorAll('.card-evidence li')].filter(li => li.querySelector('.tag.auto'));
+  assert.equal(marked.length, 1);
+  assert.match(marked[0].textContent, /test\s*automatic\s*npm test\s*board-ui task #4 passed/);
+  assert.match(marked[0].querySelector('.tag.auto').getAttribute('title'), /completion check/);
+  assert.equal(main.querySelector('.card-evidence li').querySelector('.tag.auto'), null, 'a hand-added commit is not marked');
+
+  // The kind selector drives the same attach form, and the agent datalist is still there.
+  const select = main.querySelector('select[aria-label="Work kind"]');
+  assert.equal(select.value, 'task');
+  assert.ok(main.querySelector('datalist#card-detail-agents option[value="task-1"]'));
+  await act(() => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, 'value').set.call(select, 'agent');
+    select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  });
+  await act(() => setValue(main.querySelector('input[aria-label="Work target"]'), 'task-1'));
+  await click(button('Attach work'));
+  await until(() => calls.some(c => c.path.endsWith('/cards/c-1/work')));
+  assert.deepEqual(calls.find(c => c.path.endsWith('/cards/c-1/work')).body, { kind: 'agent', target: 'task-1', title: null });
+  await until(() => rows().length === 7);
+
+  await click(main.querySelector('[aria-label="Detach abcdef1"]'));
+  await until(() => calls.filter(c => c.path.endsWith('/cards/c-1/work')).length === 2);
+  const detach = calls.filter(c => c.path.endsWith('/cards/c-1/work'))[1];
+  assert.equal(detach.options.method, 'POST');
+  assert.deepEqual(detach.body, { kind: 'commit', target: 'abcdef1234567890', detach: true });
+  await until(() => !rows().some(li => li.textContent.includes('abcdef1')));
+  assert.equal(rows().length, 6, 'only the matching item is removed');
+
 });
 
 test('answering a decision sends the option index and shows the recorded answer', async t => {
