@@ -3,6 +3,7 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { AgentSummary, Api, ApiError, BoardAcceptance, BoardCard, BoardCardDetail, BoardCardPatch, BoardData, BoardDecision, isConflict, Project } from './api';
 import { isAcceptanceMet } from './Board';
+import { CardThread } from './CardThread';
 
 const time = (iso?: string) => iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
 
@@ -66,8 +67,10 @@ const draftFrom = (card: BoardCardDetail): Draft => ({
 const decisionOpen = (d: BoardDecision) => (d.state ?? 'open') === 'open';
 
 /** The selected card: reading view plus the edits, evidence, decisions and work that write back. */
-export function CardDetail({ api, project, cardId, version, agents = [], onBack, onOpenCard, onChanged }: {
+export function CardDetail({ api, project, cardId, version, agents = [], messageSeq, onBack, onOpenCard, onChanged }: {
   api: Api; project: Project; cardId: string; version: number; agents?: AgentSummary[];
+  /** Newest conversation seq the socket has reported for this card. */
+  messageSeq?: number;
   onBack: () => void; onOpenCard?: (cardId: string) => void; onChanged?: () => void;
 }) {
   const [card, setCard] = useState<BoardCardDetail | null>(null);
@@ -350,6 +353,8 @@ export function CardDetail({ api, project, cardId, version, agents = [], onBack,
           </ul>
           {(card.dependencies?.length ?? 0) + (card.links?.length ?? 0) === 0 && <p className="muted small">No dependencies or links.</p>}
         </Section>
+
+        <CardThread api={api} projectId={project.id} cardId={card.id} messageSeq={messageSeq} />
 
         <Section title="Recent history" count={card.history?.length ?? 0}>
           {(card.history ?? []).length === 0 && <p className="muted small">No recorded activity.</p>}

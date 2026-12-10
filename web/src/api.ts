@@ -180,6 +180,7 @@ export type ServerEvent =
   | { type: 'memory'; projectId: string }
   | { type: 'sera_message'; message: SeraMessage }
   | { type: 'board'; projectId: string; version: number }
+  | { type: 'card-message'; projectId: string; cardId: string; seq: number }
   | { type: 'config' };
 
 const TOKEN_KEY = 'marten.token';
@@ -274,6 +275,10 @@ export interface BoardHistoryEntry {
 
 export interface BoardCardDetail extends BoardCard { history?: BoardHistoryEntry[] }
 export interface BoardHistoryPage { entries: BoardHistoryEntry[]; hasOlder: boolean }
+
+/** One line of a card's conversation (docs/kanban.md phase 2a). */
+export interface CardMessage { seq: number; at: string; role: 'sera' | 'agent'; author: string; text: string }
+export interface CardMessagesPage { messages: CardMessage[]; lastSeq: number }
 
 export interface BoardQuery { includeArchived?: boolean; column?: string; label?: string }
 export interface BoardCardPatch {
@@ -464,6 +469,18 @@ export class Api {
     this.call<BoardCard>('PATCH', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}`, patch);
   moveCard = (projectId: string, cardId: string, move: BoardCardMove) =>
     this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/move`, move);
+  private cardMessagesPath = (projectId: string, cardId: string) =>
+    `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/messages`;
+  /** `after` is the forward seq cursor; without it the newest page comes back. */
+  cardMessages = (projectId: string, cardId: string, query: { after?: number; limit?: number } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (query.after != null) params.set('after', String(query.after));
+    if (query.limit != null) params.set('limit', String(query.limit));
+    return this.call<CardMessagesPage>('GET', `${this.cardMessagesPath(projectId, cardId)}${params.size ? `?${params}` : ''}`, undefined, signal, true);
+  };
+  /** Appends a `sera` message; the contract leaves the response body open, so callers merge only a numeric `seq`. */
+  postCardMessage = (projectId: string, cardId: string, text: string) =>
+    this.call<Partial<CardMessage> | undefined>('POST', this.cardMessagesPath(projectId, cardId), { text });
   archiveCard = (projectId: string, cardId: string, archived: boolean) =>
     this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/archive`, { archived });
   addEvidence = (projectId: string, cardId: string, evidence: { kind: string; target: string; summary?: string | null }) =>
