@@ -385,6 +385,7 @@ api.MapGet("/agents/{id}/transcript", async (HttpContext ctx, string id, int? li
 api.MapArtifacts(manager);
 api.MapBoard(manager);
 api.MapDecisions(manager);
+api.MapOverview(manager);
 
 api.MapPost("/agents/{id}/messages", (string id, SendMessage req) => {
 	if(manager.Get(id) is not { } a) return Results.NotFound();
