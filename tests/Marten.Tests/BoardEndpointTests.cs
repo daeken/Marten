@@ -81,6 +81,8 @@ public class BoardEndpointTests {
 
 		public Task<HttpResponseMessage> Get(string path, string? bearer) => Send(HttpMethod.Get, path, bearer: bearer);
 
+		public HttpClient Raw => client;
+
 		public async ValueTask DisposeAsync() {
 			client.Dispose();
 			await app.StopAsync();
@@ -343,5 +345,107 @@ public class BoardEndpointTests {
 		Assert.Equal("board", published["type"]!.GetValue<string>());
 		Assert.Equal(app.ProjectId, published["projectId"]!.GetValue<string>());
 		Assert.Equal(2, published["version"]!.GetValue<int>());
+	}
+
+	[Fact]
+	public async Task MalformedAndOversizedDeleteBodiesAreBadRequests() {
+		await using var app = await App.Start();
+		using var created = await app.Send(HttpMethod.Post, app.BoardPath + "/columns", """{"title":"Review"}""", app.Operator);
+		var id = (await Body(created))["columns"]!.AsArray()[^1]!["id"]!.GetValue<string>();
+
+		using(var malformed = await app.Send(HttpMethod.Delete, app.BoardPath + "/columns/" + id, "{", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+		using(var huge = await app.Send(HttpMethod.Delete, app.BoardPath + "/columns/" + id, new string(' ', 70 * 1024), app.Operator)) {
+			Assert.Equal(HttpStatusCode.BadRequest, huge.StatusCode);
+			Assert.Contains("too large", (await Body(huge))["detail"]!.GetValue<string>());
+		}
+		// A chunked body carries no Content-Length, so the cap has to count the bytes it reads.
+		using(var chunked = new HttpRequestMessage(HttpMethod.Delete, app.BoardPath + "/columns/" + id)) {
+			chunked.Headers.Authorization = new("Bearer", app.Operator);
+			chunked.Content = new StringContent(new string(' ', 70 * 1024), Encoding.UTF8, "application/json");
+			chunked.Headers.TransferEncodingChunked = true;
+			using var oversized = await app.Raw.SendAsync(chunked);
+			Assert.Equal(HttpStatusCode.BadRequest, oversized.StatusCode);
+			Assert.Contains("too large", (await Body(oversized))["detail"]!.GetValue<string>());
+		}
+		using(var accepted = await app.Send(HttpMethod.Delete, app.BoardPath + "/columns/" + id, bearer: app.Operator))
+			Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+	}
+
+	[Fact]
+	public async Task WrongAcceptanceTokenKindsAreBadRequests() {
+		await using var app = await App.Start();
+		using(var text = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", """{"title":"x","acceptance":[{"text":123}]}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, text.StatusCode);
+		using(var state = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", """{"title":"x","acceptance":[{"state":true}]}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, state.StatusCode);
+		using(var scalar = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", """{"title":"x","acceptance":[123]}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, scalar.StatusCode);
+		using(var nested = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", """{"title":"x","acceptance":[{"text":{}}]}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, nested.StatusCode);
+
+		var id = await Create(app, "ok");
+		using(var patched = await app.Send(HttpMethod.Patch, app.BoardPath + "/cards/" + id, """{"acceptance":[{"text":456}]}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, patched.StatusCode);
+
+		using(var good = await app.Send(HttpMethod.Post, app.BoardPath + "/cards",
+			"""{"title":"y","acceptance":["plain",{"text":"object","state":"met"}]}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.Created, good.StatusCode);
+			var acceptance = (await Body(good))["acceptance"]!.AsArray();
+			Assert.Equal(2, acceptance.Count);
+			Assert.Equal("plain", acceptance[0]!["text"]!.GetValue<string>());
+			Assert.Equal("object", acceptance[1]!["text"]!.GetValue<string>());
+			Assert.Equal("met", acceptance[1]!["state"]!.GetValue<string>());
+		}
+	}
+
+	[Fact]
+	public async Task ColumnMutationsHonourVersionsAndEchoArchivedCards() {
+		await using var app = await App.Start();
+		var card = await Create(app, "kept");
+		using(var archived = await app.Send(HttpMethod.Post, app.BoardPath + "/cards/" + card + "/archive", """{"archived":true}""", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, archived.StatusCode);
+
+		string review;
+		int version;
+		using(var column = await app.Send(HttpMethod.Post, app.BoardPath + "/columns?includeArchived=true", """{"title":"Review"}""", app.Operator)) {
+			var board = await Body(column);
+			Assert.Equal([card], board["cards"]!.AsArray().Select(c => c!["id"]!.GetValue<string>()));
+			review = board["columns"]!.AsArray()[^1]!["id"]!.GetValue<string>();
+			version = board["version"]!.GetValue<int>();
+		}
+		using(var hidden = await app.Send(HttpMethod.Patch, app.BoardPath + "/columns/" + review, """{"title":"Code review"}""", app.Operator)) {
+			var board = await Body(hidden);
+			Assert.Empty(board["cards"]!.AsArray());
+			version = board["version"]!.GetValue<int>();
+		}
+		using(var shown = await app.Send(HttpMethod.Patch, app.BoardPath + "/columns/" + review + "?includeArchived=true", """{"title":"Review again"}""", app.Operator)) {
+			Assert.Equal([card], (await Body(shown))["cards"]!.AsArray().Select(c => c!["id"]!.GetValue<string>()));
+			version = (await Body(shown))["version"]!.GetValue<int>();
+		}
+
+		using(var stalePatch = await app.Send(HttpMethod.Patch, app.BoardPath + "/columns/" + review, """{"title":"stale","expectedVersion":0}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.Conflict, stalePatch.StatusCode);
+			var body = await Body(stalePatch);
+			Assert.Equal("board-version", body["error"]!.GetValue<string>());
+			Assert.Equal(version, body["version"]!.GetValue<int>());
+		}
+		using(var staleMove = await app.Send(HttpMethod.Post, app.BoardPath + "/columns/" + review + "/move", """{"position":0,"expectedVersion":0}""", app.Operator))
+			Assert.Equal(HttpStatusCode.Conflict, staleMove.StatusCode);
+		using(var staleDelete = await app.Send(HttpMethod.Delete, app.BoardPath + "/columns/" + review, """{"expectedVersion":0}""", app.Operator))
+			Assert.Equal(HttpStatusCode.Conflict, staleDelete.StatusCode);
+
+		using(var moved = await app.Send(HttpMethod.Post, app.BoardPath + "/columns/" + review + "/move?includeArchived=true",
+			$"{{\"position\":0,\"expectedVersion\":{version}}}", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, moved.StatusCode);
+			var board = await Body(moved);
+			Assert.Equal([card], board["cards"]!.AsArray().Select(c => c!["id"]!.GetValue<string>()));
+			version = board["version"]!.GetValue<int>();
+		}
+		using(var deleted = await app.Send(HttpMethod.Delete, app.BoardPath + "/columns/" + review + "?includeArchived=true",
+			$"{{\"expectedVersion\":{version}}}", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, deleted.StatusCode);
+			Assert.Equal([card], (await Body(deleted))["cards"]!.AsArray().Select(c => c!["id"]!.GetValue<string>()));
+		}
 	}
 }

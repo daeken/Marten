@@ -384,4 +384,57 @@ public class BoardStoreTests {
 		Assert.Throws<BoardReferenceException>(() => f.Store.PatchCard(f.ProjectId, child.Id,
 			new CardPatch { ParentId = Optional<string>.Of(child.Id) }, null, null, "Sera"));
 	}
+
+	[Fact]
+	public void DeleteColumnRenumbersTheTargetColumnInsteadOfCollidingAtTheWindowEdge() {
+		using var f = new Fixture();
+		WriteBoard(f, 5,
+			new BoardCard { Id = "c-low", ColumnId = "col-pending", Position = 1024, Title = "low" },
+			new BoardCard { Id = "c-top", ColumnId = "col-pending", Position = BoardDefaults.MaxPosition, Title = "top" },
+			new BoardCard { Id = "c-x", ColumnId = "col-backlog", Position = 1024, Title = "x" },
+			new BoardCard { Id = "c-y", ColumnId = "col-backlog", Position = 2048, Title = "y" });
+
+		var board = f.Store.DeleteColumn(f.ProjectId, "col-backlog", "col-pending", "Sera");
+		var rehomed = board.Cards.Where(c => c.ColumnId == "col-pending").OrderBy(c => c.Position).ThenBy(c => c.Id, StringComparer.Ordinal).ToList();
+		Assert.Equal(["c-low", "c-top", "c-x", "c-y"], rehomed.Select(c => c.Id));
+		Assert.Equal(rehomed.Count, rehomed.Select(c => c.Position).Distinct().Count());
+		Assert.All(rehomed, c => Assert.InRange(c.Position, 1, BoardDefaults.MaxPosition));
+		Assert.Equal([1024, 2048, 3072, 4096], rehomed.Select(c => c.Position));
+		Assert.Equal(6, board.Version);
+		var all = f.Store.Read(f.ProjectId).Cards.GroupBy(c => c.ColumnId);
+		Assert.All(all, column => Assert.Equal(column.Count(), column.Select(c => c.Position).Distinct().Count()));
+
+		// With room to spare the survivors keep their positions and the newcomer lands past them.
+		using var g = new Fixture();
+		WriteBoard(g, 1,
+			new BoardCard { Id = "c-low", ColumnId = "col-pending", Position = 1024, Title = "low" },
+			new BoardCard { Id = "c-x", ColumnId = "col-backlog", Position = 1024, Title = "x" });
+		var plain = g.Store.DeleteColumn(g.ProjectId, "col-backlog", "col-pending", "Sera");
+		Assert.Equal(1024, plain.Cards.Single(c => c.Id == "c-low").Position);
+		Assert.Equal(2048, plain.Cards.Single(c => c.Id == "c-x").Position);
+	}
+
+	[Fact]
+	public void ColumnMutationsHonourAnExpectedVersion() {
+		using var f = new Fixture();
+		var added = f.Store.AddColumn(f.ProjectId, new ColumnCreate { Title = "Review" }, "Sera");
+		var review = added.Columns[^1].Id;
+		Assert.Equal(1, added.Version);
+
+		Assert.Throws<BoardVersionConflict>(() => f.Store.PatchColumn(f.ProjectId, review,
+			new ColumnPatch { Title = Optional<string>.Of("Code review") }, "Sera", 0));
+		Assert.Equal(2, f.Store.PatchColumn(f.ProjectId, review,
+			new ColumnPatch { Title = Optional<string>.Of("Code review") }, "Sera", 1).Version);
+
+		Assert.Throws<BoardVersionConflict>(() => f.Store.MoveColumn(f.ProjectId, review, 0, "Sera", 1));
+		Assert.Equal(3, f.Store.MoveColumn(f.ProjectId, review, 0, "Sera", 2).Version);
+
+		Assert.Throws<BoardVersionConflict>(() => f.Store.DeleteColumn(f.ProjectId, review, null, "Sera", 2));
+		Assert.Equal(4, f.Store.DeleteColumn(f.ProjectId, review, null, "Sera", 3).Version);
+
+		// The conflict carries the version the caller has to re-read.
+		var conflict = Assert.Throws<BoardVersionConflict>(() => f.Store.PatchColumn(f.ProjectId, "col-pending",
+			new ColumnPatch { Title = Optional<string>.Of("x") }, "Sera", 1));
+		Assert.Equal(4, conflict.Version);
+	}
 }
