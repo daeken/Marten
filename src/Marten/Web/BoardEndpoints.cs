@@ -27,7 +27,7 @@ internal static class BoardEndpoints {
 			var store = Store(manager);
 			if(store.Card(projectId, cardId) is not { } card) return Results.NotFound();
 			// The full card carries its own recent history, as the contract's "full card + history".
-			var node = JsonSerializer.SerializeToNode(card, JsonIO.Options)!.AsObject();
+			var node = JsonSerializer.SerializeToNode(store.WithWorkTitles(card), JsonIO.Options)!.AsObject();
 			var page = store.History(projectId, cardId, CardHistory, null);
 			node["history"] = JsonSerializer.SerializeToNode(page.Entries.Select(HistoryItem).ToList(), JsonIO.Options);
 			return Results.Json(node);
@@ -37,7 +37,7 @@ internal static class BoardEndpoints {
 			var store = Store(manager);
 			var card = store.CreateCard(projectId, create, Actor);
 			Publish(manager, store, projectId);
-			return Results.Created($"/api/projects/{projectId}/board/cards/{card.Id}", card);
+			return Results.Created($"/api/projects/{projectId}/board/cards/{card.Id}", store.WithWorkTitles(card));
 		})).AllowPaired();
 
 		routes.MapPatch("/cards/{cardId}", (string projectId, string cardId, JsonObject body) => Run(() => {
@@ -46,7 +46,7 @@ internal static class BoardEndpoints {
 			var card = store.PatchCard(projectId, cardId, ParsePatch(body), ExpectedVersion(body),
 				ExpectedUpdatedAt(body), Actor);
 			PublishIfChanged(manager, store, projectId, before);
-			return Results.Ok(card);
+			return Card(store, card);
 		})).AllowPaired();
 
 		routes.MapPost("/cards/{cardId}/move", (string projectId, string cardId, CardMove move) => Run(() => {
@@ -55,7 +55,7 @@ internal static class BoardEndpoints {
 			var before = store.Version(projectId);
 			var card = store.MoveCard(projectId, cardId, move, move.ExpectedVersion, Actor);
 			PublishIfChanged(manager, store, projectId, before);
-			return Results.Ok(card);
+			return Card(store, card);
 		})).AllowPaired();
 
 		routes.MapPost("/cards/{cardId}/archive", (string projectId, string cardId, CardArchive? body) => Run(() => {
@@ -63,14 +63,14 @@ internal static class BoardEndpoints {
 			var before = store.Version(projectId);
 			var card = store.SetArchived(projectId, cardId, body?.Archived ?? true, Actor);
 			PublishIfChanged(manager, store, projectId, before);
-			return Results.Ok(card);
+			return Card(store, card);
 		})).AllowPaired();
 
 		routes.MapPost("/cards/{cardId}/evidence", (string projectId, string cardId, EvidenceAdd add) => Run(() => {
 			var store = Store(manager);
 			var card = store.AddEvidence(projectId, cardId, add, Actor);
 			Publish(manager, store, projectId);
-			return Results.Ok(card);
+			return Card(store, card);
 		})).AllowPaired();
 
 		// One route for both shapes: phase 2b's kind and target (with detach), and the phase 1 agent, task and note.
@@ -84,18 +84,18 @@ internal static class BoardEndpoints {
 					throw new BoardRequestException("Detaching work needs the kind and target of the item to remove.");
 				var (detached, _) = store.DetachWork(projectId, cardId, work, Actor);
 				PublishIfChanged(manager, store, projectId, before);
-				return Results.Ok(detached);
+				return Card(store, detached);
 			}
 			if(!string.IsNullOrWhiteSpace(work.Kind) || !string.IsNullOrWhiteSpace(work.Target)) {
 				// agentId is optional here and names the owner of a task item; the tool always sends the caller.
 				var (attached, _) = store.AttachWork(projectId, cardId, work, post.AgentId ?? "", Actor);
 				PublishIfChanged(manager, store, projectId, before);
-				return Results.Ok(attached);
+				return Card(store, attached);
 			}
 			if(!string.IsNullOrWhiteSpace(post.AgentId)) {
 				var card = store.AddWork(projectId, cardId, new WorkAdd { AgentId = post.AgentId, Task = post.Task, Note = post.Note }, Actor);
 				Publish(manager, store, projectId);
-				return Results.Ok(card);
+				return Card(store, card);
 			}
 			throw new BoardRequestException("A work item needs a kind and a target; the phase 1 agentId, task and note still attach.");
 		})).AllowPaired();
@@ -104,14 +104,14 @@ internal static class BoardEndpoints {
 			var store = Store(manager);
 			var card = store.AskDecision(projectId, cardId, ask, Actor);
 			Publish(manager, store, projectId);
-			return Results.Ok(card);
+			return Card(store, card);
 		})).AllowPaired();
 
 		routes.MapPost("/cards/{cardId}/decisions/{decisionId}/answer", (string projectId, string cardId, string decisionId, DecisionAnswerInput answer) => Run(() => {
 			var store = Store(manager);
 			var card = store.AnswerDecision(projectId, cardId, decisionId, answer, Actor);
 			Publish(manager, store, projectId);
-			return Results.Ok(card);
+			return Card(store, card);
 		})).AllowPaired();
 
 		// ---- Card conversations ----
@@ -271,6 +271,9 @@ internal static class BoardEndpoints {
 			.Select(Summary).ToList();
 		return new { board.Version, board.Columns, cards };
 	}
+
+	/// <summary>A full card as the board serves it: work items naming a task carry its title, resolved on the way out.</summary>
+	static IResult Card(BoardStore store, BoardCard card) => Results.Ok(store.WithWorkTitles(card));
 
 	static object Summary(BoardCard card) => new {
 		card.Id, card.ColumnId, card.Position, card.Title, card.Priority, card.Labels,

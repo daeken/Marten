@@ -26,6 +26,24 @@ public sealed partial class BoardStore(Func<AgentManager> manager) {
 	public BoardCard? Card(string projectId, string cardId) =>
 		Load(RequireProject(projectId)).Cards.FirstOrDefault(c => c.Id == cardId);
 
+	/// <summary>
+	/// The card as a reader should see it: every work item naming a task carries that task's title, looked up on the
+	/// agent that owns it. The copy is for the response only, so the stored item keeps its shape; an unknown agent or a
+	/// task that no longer exists leaves the item with no title, and it still reads by its number.
+	/// </summary>
+	public BoardCard WithWorkTitles(BoardCard card) {
+		if(card.Work.Count == 0) return card;
+		var changed = false;
+		var work = new List<WorkItem>(card.Work.Count);
+		foreach(var item in card.Work) {
+			var title = BoardWorkKinds.NamedTask(item) is { } taskId && manager().Get(item.AgentId)?.GetTask(taskId)?.Title is { Length: > 0 } known
+				? known : null;
+			if(!string.Equals(title, item.TaskTitle, StringComparison.Ordinal)) changed = true;
+			work.Add(item with { TaskTitle = title });
+		}
+		return changed ? card with { Work = work } : card;
+	}
+
 	/// <summary>The board's current version; also the cheapest way to learn that a project exists.</summary>
 	public int Version(string projectId) => Load(RequireProject(projectId)).Version;
 

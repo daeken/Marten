@@ -640,4 +640,52 @@ public class BoardEndpointTests {
 			Assert.Equal([card], (await Body(deleted))["cards"]!.AsArray().Select(c => c!["id"]!.GetValue<string>()));
 		}
 	}
+
+	[Fact]
+	public async Task CardDetailResolvesTaskTitlesAndLeavesTheStoredItemsAlone() {
+		await using var app = await App.Start(withOrchestrator: true);
+		var orchestrator = app.Orchestrator!;
+		var task = orchestrator.AddTask("Render the summaries", "test");
+		var second = orchestrator.AddTask("Second task", "test");
+		var id = await Create(app, "work titles");
+		var cardPath = app.BoardPath + "/cards/" + id;
+
+		// A card_work task item whose owner and task both still exist, and the same route's response carries the title.
+		using(var named = await app.Send(HttpMethod.Post, cardPath + "/work",
+			$"{{\"kind\":\"task\",\"target\":\"{task.Id}\",\"agentId\":\"{orchestrator.Info.Id}\"}}", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, named.StatusCode);
+			Assert.Equal("Render the summaries", Assert.Single((await Body(named))["work"]!.AsArray())!["taskTitle"]!.GetValue<string>());
+		}
+		// The second task exists but its named owner does not.
+		using(var unknownAgent = await app.Send(HttpMethod.Post, cardPath + "/work",
+			$"{{\"kind\":\"task\",\"target\":\"{second.Id}\",\"agentId\":\"agent-gone\"}}", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, unknownAgent.StatusCode);
+		// The owner exists but names a task that was never there (the same is true of a deleted one: it is simply gone).
+		using(var unknownTask = await app.Send(HttpMethod.Post, cardPath + "/work",
+			$"{{\"kind\":\"task\",\"target\":\"999\",\"agentId\":\"{orchestrator.Info.Id}\"}}", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, unknownTask.StatusCode);
+		// The phase 1 shape names the same task with an agent, a task and a note, and resolves the same way.
+		using(var legacy = await app.Send(HttpMethod.Post, cardPath + "/work",
+			$"{{\"agentId\":\"{orchestrator.Info.Id}\",\"task\":\"{task.Id}\",\"note\":\"phase one\"}}", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, legacy.StatusCode);
+
+		using(var read = await app.Get(cardPath, app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+			var work = (await Body(read))["work"]!.AsArray();
+			Assert.Equal(4, work.Count);
+			Assert.Equal("Render the summaries", work[0]!["taskTitle"]!.GetValue<string>());
+			Assert.False(work[1]!.AsObject().ContainsKey("taskTitle"));
+			Assert.False(work[2]!.AsObject().ContainsKey("taskTitle"));
+			Assert.Equal("Render the summaries", work[3]!["taskTitle"]!.GetValue<string>());
+			// An unresolved item keeps its own shape, note included.
+			Assert.Equal("phase one", work[3]!["note"]!.GetValue<string>());
+			Assert.Equal(second.Id.ToString(), work[1]!["target"]!.GetValue<string>());
+		}
+
+		// The title is served, never stored: the card's items keep their shape and board.json carries no title field.
+		var stored = app.Manager.Boards!.Card(app.ProjectId, id)!;
+		Assert.All(stored.Work, item => Assert.Null(item.TaskTitle));
+		var board = File.ReadAllText(Path.Combine(app.Manager.GetProject(app.ProjectId)!.Directory, "board", "board.json"));
+		Assert.DoesNotContain("taskTitle", board);
+	}
 }
