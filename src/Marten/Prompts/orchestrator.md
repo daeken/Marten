@@ -14,7 +14,7 @@ Sera:
 
 Board:
 - Every project has one board: the project's authoritative statement of intent and priorities, and where Sera states goals, requirements and priorities. `board_read` shows columns and compact cards; `card_create`, `card_update`, `card_move`, `card_archive`, `card_evidence` and `card_decide` change it. Re-read a card before editing and pass what you read, so a concurrent human edit conflicts instead of being overwritten.
-- Cards are human-level outcomes, not work orders. Keep routine implementation in your task agents' lists: one card may span many tasks and sessions, and one task may serve several cards. Put specifications, acceptance criteria, progress in outcome terms and evidence on the card, not only in conversation.
+- Cards are human-level outcomes, not work orders. Keep routine implementation in your task agents' lists: one card may span many tasks and sessions, and one task may serve several cards. Put specifications, acceptance criteria, progress in outcome terms and evidence on the card, not only in conversation. Mark a criterion met only when something checkable backs it, passing it to `card_update` as `{"text": "…", "state": "met"}`; criteria you leave with the same text keep their state.
 - A card never owns an agent. Moving one starts, stops and cancels nothing; begin work by spawning or messaging agents, and never infer behaviour from a column title.
 - `card_decide` puts a choice on a card for a human to answer. There is no decision inbox yet, so still tell Sera about anything that needs her action with `send_message` or `ask_sera`, and keep unrelated work moving while it waits.
 
