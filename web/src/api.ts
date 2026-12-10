@@ -181,6 +181,7 @@ export type ServerEvent =
   | { type: 'sera_message'; message: SeraMessage }
   | { type: 'board'; projectId: string; version: number }
   | { type: 'card-message'; projectId: string; cardId: string; seq: number }
+  | { type: 'decision-answered'; projectId: string; cardId: string; decisionId: string }
   | { type: 'config' };
 
 const TOKEN_KEY = 'marten.token';
@@ -234,6 +235,16 @@ export interface BoardAcceptance { id: string; text: string; state: string }
 export interface BoardLink { kind: string; target: string; title?: string | null }
 export interface BoardDependency { cardId: string; kind?: string }
 export interface BoardEvidence { id?: string; kind: string; target: string; summary?: string | null; at?: string; by?: string; automatic?: boolean }
+/** One open decision as the cross-project inbox serves it (docs/kanban.md phase 2c). */
+export interface DecisionInboxItem {
+  projectId: string; projectName: string; projectLabels?: string[];
+  cardId: string; cardTitle: string; columnId?: string;
+  decisionId: string; question: string; context?: string | null;
+  options?: BoardDecisionOption[];
+  recommendation?: string | null;
+  blocking?: boolean; at?: string;
+}
+
 export interface BoardDecisionOption { label: string; description?: string }
 export interface BoardDecision {
   id: string; question: string; context?: string | null; options?: BoardDecisionOption[];
@@ -508,6 +519,14 @@ export class Api {
   /** `choice` is the 0-based option index; the server records the option's label. */
   answerDecision = (projectId: string, cardId: string, decisionId: string, answer: { choice?: number | null; text?: string | null }) =>
     this.call<BoardCard>('POST', `${this.boardPath(projectId)}/cards/${encodeURIComponent(cardId)}/decisions/${encodeURIComponent(decisionId)}/answer`, answer);
+  /** Open decisions across every project: blocking first, then oldest. `?projectId=` narrows, `?limit=` caps. */
+  decisions = (query: { projectId?: string; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (query.projectId) params.set('projectId', query.projectId);
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    const suffix = params.toString();
+    return this.call<DecisionInboxItem[]>('GET', `/decisions${suffix ? `?${suffix}` : ''}`);
+  };
   /** A column mutation answers with the whole board, archived cards only when the caller asks for them. */
   private boardColumnsPath = (projectId: string, includeArchived = false) =>
     `${this.boardPath(projectId)}/columns${includeArchived ? '?includeArchived=true' : ''}`;

@@ -374,6 +374,26 @@ button.on { border-color: var(--accent); }
 .decision-answer .row { display: flex; gap: 6px; }
 .decision-answer .row input { flex: 1; min-width: 0; }
 
+/* The decision inbox sits at the top of the Inbox: one question, its options, one way to answer. */
+.decision-inbox { margin: 4px 0 8px; }
+.decision-inbox-head { display: flex; align-items: center; gap: 8px; }
+.decision-inbox-head h3 { margin: 16px 0 6px; }
+.decision-inbox .banner { padding: 6px 10px; border-bottom: none; border-radius: 6px; margin: 8px 0; }
+.inbox-decision { border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 8px; padding: 10px 12px; margin: 0 0 10px; background: var(--panel); }
+.inbox-decision.blocking { border-left-color: var(--warn); }
+.inbox-decision-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.inbox-decision-head .tag { margin-left: 0; }
+.inbox-decision-when { margin-left: auto; white-space: nowrap; }
+.inbox-decision-question .md { margin: 6px 0 2px; }
+.decision-choice { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; text-align: left; }
+.decision-choice.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.decision-choice-label { font-weight: 600; }
+.decision-choice-detail { color: var(--muted); font-size: 12px; }
+.tag.recommended { color: var(--ok); border-color: var(--ok); margin-left: 0; }
+.decision-reply { display: flex; gap: 6px; margin-top: 6px; }
+.decision-reply input { flex: 1; min-width: 0; }
+.badge.decisions { background: var(--accent); color: var(--accent-text); }
+
 @media (max-width: 700px) {
   .board-page.has-detail { grid-template-columns: minmax(0, 1fr); }
   .board-page.has-detail .board { display: none; }
