@@ -11,8 +11,9 @@ namespace Marten.Board;
 /// <summary>
 /// The only writer of a project's board/board.json and board/history.jsonl. One lock per project
 /// serialises mutations; readers rely on the atomic replace, and history is append-only.
+/// Card conversations live beside them under board/cards/ (see CardThread.cs) and share the lock.
 /// </summary>
-public sealed class BoardStore(Func<AgentManager> manager) {
+public sealed partial class BoardStore(Func<AgentManager> manager) {
 	const int HistoryMax = 500;
 	const int HistoryDefault = 50;
 	static readonly ConcurrentDictionary<string, object> gates = new(StringComparer.Ordinal);

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Marten.Agents;
 using Marten.Board;
@@ -22,30 +23,44 @@ public class BoardEndpointTests {
 		readonly HttpClient client;
 
 		public string ProjectId { get; }
+		public AgentManager Manager { get; }
+		public Agent? Orchestrator { get; }
 		public string PairedToken { get; }
 		public string Operator => security.Token;
 		public List<string> Events { get; } = [];
 
 		readonly Security security;
 
-		App(WebApplication app, HttpClient client, string projectId, DevicePairing pairing, Security security) {
+		App(WebApplication app, HttpClient client, string projectId, DevicePairing pairing, Security security, AgentManager manager, Agent? orchestrator) {
 			this.app = app;
 			this.client = client;
 			ProjectId = projectId;
+			Manager = manager;
+			Orchestrator = orchestrator;
 			this.security = security;
 			PairedToken = pairing.Redeem(pairing.Create()!.Code, "fixture")!;
 		}
 
 		public string BoardPath => $"/api/projects/{ProjectId}/board";
 
-		public static async Task<App> Start() {
+		/// <summary>A board over a fixture project; withOrchestrator spawns the project's orchestrator as Marten would.</summary>
+		public static async Task<App> Start(bool withOrchestrator = false) {
 			var dir = new TempDir();
 			var home = new Home(dir.File("home"));
 			AgentManager? manager = null;
 			var store = new BoardStore(() => manager!);
 			manager = new AgentManager(home, new Config(), new FakeBackend(), new ToolRegistry()) { Boards = store };
-			var projectId = Project.Create(home.Projects, "fixture", [dir.Path], null, false).Info.Id;
-			manager.LoadAll();
+			string projectId;
+			Agent? orchestrator = null;
+			if(withOrchestrator) {
+				// CreateProject registers the project and starts its orchestrator; nothing is on disk to load.
+				var created = manager.CreateProject("fixture", [dir.Path], null, false);
+				projectId = created.Project.Info.Id;
+				orchestrator = created.Orchestrator;
+			} else {
+				projectId = Project.Create(home.Projects, "fixture", [dir.Path], null, false).Info.Id;
+				manager.LoadAll();
+			}
 			var builder = WebApplication.CreateSlimBuilder();
 			builder.Logging.ClearProviders();
 			builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -66,7 +81,7 @@ public class BoardEndpointTests {
 				Pairing = pairing, ClientAuth = t => t == "outside" ? t : null,
 			};
 			var client = new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(15) };
-			var self = new App(app, client, projectId, pairing, security);
+			var self = new App(app, client, projectId, pairing, security, manager, orchestrator);
 			manager.Events += ev => { lock(self.Events) self.Events.Add(JsonIO.Serialize(ev)); };
 			return self;
 		}
@@ -397,6 +412,123 @@ public class BoardEndpointTests {
 			Assert.Equal("object", acceptance[1]!["text"]!.GetValue<string>());
 			Assert.Equal("met", acceptance[1]!["state"]!.GetValue<string>());
 		}
+	}
+
+	[Fact]
+	public async Task CardMessagesTravelOverHttpAndPublishOneEventEach() {
+		await using var app = await App.Start();
+		var id = await Create(app, "Renderer");
+		var path = app.BoardPath + $"/cards/{id}/messages";
+
+		using(var anonymous = await app.Get(path, null)) Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+		using(var outside = await app.Get(path, "outside")) Assert.Equal(HttpStatusCode.Forbidden, outside.StatusCode);
+		using(var outsideWrite = await app.Send(HttpMethod.Post, path, "{\"text\":\"x\"}", "outside"))
+			Assert.Equal(HttpStatusCode.Forbidden, outsideWrite.StatusCode);
+
+		using(var empty = await app.Get(path, app.Operator)) {
+			Assert.True(empty.Headers.CacheControl?.NoStore);
+			var page = await Body(empty);
+			Assert.Empty(page["messages"]!.AsArray());
+			Assert.Equal(0, page["lastSeq"]!.GetValue<int>());
+			Assert.False(page["hasOlder"]!.GetValue<bool>());
+		}
+
+		lock(app.Events) app.Events.Clear();
+		using(var posted = await app.Send(HttpMethod.Post, path, """{"text":"  Can you land this?  "}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, posted.StatusCode);
+			var message = await Body(posted);
+			Assert.Equal(1, message["seq"]!.GetValue<int>());
+			Assert.Equal("sera", message["role"]!.GetValue<string>());
+			Assert.Equal("Sera", message["author"]!.GetValue<string>());
+			Assert.Equal("Can you land this?", message["text"]!.GetValue<string>());
+		}
+		lock(app.Events) {
+			var published = JsonNode.Parse(Assert.Single(app.Events, e => e.Contains("card-message")))!;
+			Assert.Equal("card-message", published["type"]!.GetValue<string>());
+			Assert.Equal(app.ProjectId, published["projectId"]!.GetValue<string>());
+			Assert.Equal(id, published["cardId"]!.GetValue<string>());
+			Assert.Equal(1, published["seq"]!.GetValue<int>());
+		}
+
+		using(var paired = await app.Send(HttpMethod.Post, path, """{"text":"from the phone"}""", app.PairedToken, "paired.example"))
+			Assert.Equal(HttpStatusCode.OK, paired.StatusCode);
+		using(var read = await app.Get(path + "?limit=1", app.Operator)) {
+			var page = await Body(read);
+			Assert.Equal("from the phone", Assert.Single(page["messages"]!.AsArray())!["text"]!.GetValue<string>());
+			Assert.Equal(2, page["lastSeq"]!.GetValue<int>());
+			Assert.True(page["hasOlder"]!.GetValue<bool>());
+		}
+		using(var tail = await app.Get(path + "?after=2", app.Operator)) {
+			Assert.Empty((await Body(tail))["messages"]!.AsArray());
+		}
+		using(var olderPage = await app.Get(path + "?before=2&limit=1", app.Operator)) {
+			var page = await Body(olderPage);
+			Assert.Equal("Can you land this?", Assert.Single(page["messages"]!.AsArray())!["text"]!.GetValue<string>());
+			Assert.Equal(2, page["lastSeq"]!.GetValue<int>());
+			Assert.False(page["hasOlder"]!.GetValue<bool>());
+		}
+
+		// Chat is not a board mutation: the version stands and no board event was published for the messages.
+		Assert.Equal(1, app.Manager.Boards!.Version(app.ProjectId));
+		using(var board = await app.Get(app.BoardPath, app.Operator)) Assert.Equal(1, (await Body(board))["version"]!.GetValue<int>());
+
+		using(var unknown = await app.Get(app.BoardPath + "/cards/c-missing/messages", app.Operator))
+			Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+		using(var unknownWrite = await app.Send(HttpMethod.Post, app.BoardPath + "/cards/c-missing/messages", "{\"text\":\"x\"}", app.Operator))
+			Assert.Equal(HttpStatusCode.NotFound, unknownWrite.StatusCode);
+		using(var emptyText = await app.Send(HttpMethod.Post, path, "{\"text\":\"   \"}", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, emptyText.StatusCode);
+		using(var noBody = await app.Send(HttpMethod.Post, path, null, app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, noBody.StatusCode);
+		using(var oversized = await app.Send(HttpMethod.Post, path, JsonSerializer.Serialize(new { text = new string('x', BoardStore.ThreadTextMax + 1) }), app.Operator)) {
+			Assert.Equal(HttpStatusCode.BadRequest, oversized.StatusCode);
+			Assert.Contains("8,192", (await Body(oversized))["detail"]!.GetValue<string>());
+		}
+	}
+
+	[Fact]
+	public async Task PostingAMessageWakesTheProjectsOrchestratorWithTheCard() {
+		await using var app = await App.Start(withOrchestrator: true);
+		var orchestrator = app.Orchestrator!;
+		var id = await Create(app, "Renderer");
+		Assert.DoesNotContain(orchestrator.Transcript.Entries, e => e.Kind == EntryKind.Message);
+
+		using(var posted = await app.Send(HttpMethod.Post, app.BoardPath + $"/cards/{id}/messages", """{"text":"Can you land this today?"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, posted.StatusCode);
+
+		await Wait.Until(() => orchestrator.Transcript.Entries.Any(e => e.Kind == EntryKind.Message && e.Text!.Contains("card_reply")));
+		var wake = orchestrator.Transcript.Entries.First(e => e.Kind == EntryKind.Message);
+		Assert.Equal("Sera", wake.From);
+		Assert.Contains(id, wake.Text);
+		Assert.Contains("Renderer", wake.Text);
+		Assert.Contains("Backlog", wake.Text);
+		Assert.Contains("Can you land this today?", wake.Text);
+		Assert.Contains("card_reply", wake.Text);
+	}
+
+	[Fact]
+	public async Task AMessageIsStillTheRecordWhenTheOrchestratorIsPausedOrClosed() {
+		await using var paused = await App.Start(withOrchestrator: true);
+		paused.Manager.SetPausedAll(true);
+		var id = await Create(paused, "quiet");
+		using(var posted = await paused.Send(HttpMethod.Post, paused.BoardPath + $"/cards/{id}/messages", """{"text":"while paused"}""", paused.Operator))
+			Assert.Equal(HttpStatusCode.OK, posted.StatusCode);
+		Assert.Equal(1, paused.Orchestrator!.PendingCount);
+		using(var read = await paused.Get(paused.BoardPath + $"/cards/{id}/messages", paused.Operator))
+			Assert.Equal("while paused", Assert.Single((await Body(read))["messages"]!.AsArray())!["text"]!.GetValue<string>());
+
+		await using var closed = await App.Start(withOrchestrator: true);
+		var closedId = await Create(closed, "closed card");
+		closed.Orchestrator!.SetClosed(true);
+		using(var posted = await closed.Send(HttpMethod.Post, closed.BoardPath + $"/cards/{closedId}/messages", """{"text":"nobody home"}""", closed.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, posted.StatusCode);
+			Assert.Equal(1, (await Body(posted))["seq"]!.GetValue<int>());
+		}
+		// A closed orchestrator stays closed rather than being reopened by a card message.
+		Assert.True(closed.Orchestrator!.Info.Closed);
+		Assert.Equal(0, closed.Orchestrator.PendingCount);
+		using(var read = await closed.Get(closed.BoardPath + $"/cards/{closedId}/messages", closed.Operator))
+			Assert.Equal("nobody home", Assert.Single((await Body(read))["messages"]!.AsArray())!["text"]!.GetValue<string>());
 	}
 
 	[Fact]

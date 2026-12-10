@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Marten.Agents;
 using Marten.Board;
 using Marten.Storage;
@@ -8,6 +9,7 @@ namespace Marten.Tests;
 
 public class BoardToolTests : IAsyncLifetime {
 	readonly TempDir dir = new();
+	readonly List<string> events = [];
 	AgentManager manager;
 	Agent alpha, beta, worker, chat;
 
@@ -26,8 +28,10 @@ public class BoardToolTests : IAsyncLifetime {
 		var tools = new ToolRegistry()
 			.Add(new BoardReadTool(get)).Add(new CardCreateTool(get)).Add(new CardUpdateTool(get))
 			.Add(new CardMoveTool(get)).Add(new CardArchiveTool(get)).Add(new CardEvidenceTool(get))
-			.Add(new CardDecideTool(get));
-		return m = new AgentManager(new Home(dir.File("home")), new Config(), new RoutedBackend(), tools) { Boards = new BoardStore(get) };
+			.Add(new CardDecideTool(get)).Add(new CardReplyTool(get));
+		m = new AgentManager(new Home(dir.File("home")), new Config(), new RoutedBackend(), tools) { Boards = new BoardStore(get) };
+		m.Events += ev => { lock(events) events.Add(JsonIO.Serialize(ev)); };
+		return m;
 	}
 
 	public Task InitializeAsync() => Task.CompletedTask;
@@ -47,7 +51,7 @@ public class BoardToolTests : IAsyncLifetime {
 	[Fact]
 	public async Task EveryToolIsListedAndWorksOnTheCallersOwnProject() {
 		var names = manager.Tools.SpecsFor(worker).Select(t => t.Name).ToList();
-		foreach(var name in new[] { "board_read", "card_create", "card_update", "card_move", "card_archive", "card_evidence", "card_decide" })
+		foreach(var name in new[] { "board_read", "card_create", "card_update", "card_move", "card_archive", "card_evidence", "card_decide", "card_reply" })
 			Assert.Contains(name, names);
 		// A chat with no project still sees the tools; it gets a refusal when it calls one.
 		Assert.Contains("board_read", manager.Tools.SpecsFor(chat).Select(t => t.Name));
@@ -346,6 +350,50 @@ public class BoardToolTests : IAsyncLifetime {
 		var fewOptions = await Call(worker, "card_decide", new { cardId = "c-00000000", question = "q", options = new[] { "only" } });
 		Assert.True(fewOptions.IsError);
 		Assert.Contains("2 to 6 options", fewOptions.Text);
+	}
+
+	[Fact]
+	public async Task CardReplyAppendsAsTheCallerOnItsOwnProjectOnly() {
+		var created = await Call(worker, "card_create", new { title = "Renderer card", acceptance = new[] { "tests pass" } });
+		Success(created);
+		var cardId = CardId(created.Text);
+		var projectId = ProjectId(worker);
+		lock(events) events.Clear();
+
+		var replied = await Call(worker, "card_reply", new { cardId, text = "  Landed it.  " });
+		Success(replied);
+		Assert.Contains(cardId, replied.Text);
+		var message = Assert.Single(manager.Boards!.Messages(projectId, cardId).Messages);
+		Assert.Equal("Landed it.", message.Text);
+		Assert.Equal(ThreadRoles.Agent, message.Role);
+		Assert.Equal($"{worker.Info.Name} ({worker.Info.Id})", message.Author);
+
+		// One event per message, so a live UI appends the answer without a refetch.
+		string eventJson;
+		lock(events) eventJson = Assert.Single(events, e => e.Contains("card-message"));
+		var published = JsonNode.Parse(eventJson)!;
+		Assert.Equal("card-message", published["type"]!.GetValue<string>());
+		Assert.Equal(projectId, published["projectId"]!.GetValue<string>());
+		Assert.Equal(cardId, published["cardId"]!.GetValue<string>());
+		Assert.Equal(1, published["seq"]!.GetValue<int>());
+
+		// Another project's card is unreachable whether it is named explicitly or merely addressed by id.
+		var betaCard = manager.Boards!.CreateCard(ProjectId(beta), new CardCreate { Title = "beta card" }, "test");
+		var crossed = await Call(worker, "card_reply", new { cardId = betaCard.Id, text = "x", project = ProjectId(beta) });
+		Assert.True(crossed.IsError);
+		Assert.Contains("only reach your own project", crossed.Text);
+		var foreign = await Call(worker, "card_reply", new { cardId = betaCard.Id, text = "x" });
+		Assert.True(foreign.IsError);
+		Assert.Contains("Unknown card", foreign.Text);
+		Assert.Empty(manager.Boards!.Messages(ProjectId(beta), betaCard.Id).Messages);
+
+		var empty = await Call(worker, "card_reply", new { cardId, text = "   " });
+		Assert.True(empty.IsError);
+		Assert.Contains("needs text", empty.Text);
+		var missing = await Call(worker, "card_reply", new { cardId, text = new string('x', BoardStore.ThreadTextMax + 1) });
+		Assert.True(missing.IsError);
+		Assert.Contains("8,192", missing.Text);
+		Assert.Single(manager.Boards!.Messages(projectId, cardId).Messages);
 	}
 
 	[Fact]
