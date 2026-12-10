@@ -1,0 +1,347 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json.Nodes;
+using Marten.Agents;
+using Marten.Board;
+using Marten.Projects;
+using Marten.Storage;
+using Marten.Tools;
+using Marten.Web;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace Marten.Tests;
+
+public class BoardEndpointTests {
+	sealed class App : IAsyncDisposable {
+		readonly TempDir dir = new();
+		readonly WebApplication app;
+		readonly HttpClient client;
+
+		public string ProjectId { get; }
+		public string PairedToken { get; }
+		public string Operator => security.Token;
+		public List<string> Events { get; } = [];
+
+		readonly Security security;
+
+		App(WebApplication app, HttpClient client, string projectId, DevicePairing pairing, Security security) {
+			this.app = app;
+			this.client = client;
+			ProjectId = projectId;
+			this.security = security;
+			PairedToken = pairing.Redeem(pairing.Create()!.Code, "fixture")!;
+		}
+
+		public string BoardPath => $"/api/projects/{ProjectId}/board";
+
+		public static async Task<App> Start() {
+			var dir = new TempDir();
+			var home = new Home(dir.File("home"));
+			AgentManager? manager = null;
+			var store = new BoardStore(() => manager!);
+			manager = new AgentManager(home, new Config(), new FakeBackend(), new ToolRegistry()) { Boards = store };
+			var projectId = Project.Create(home.Projects, "fixture", [dir.Path], null, false).Info.Id;
+			manager.LoadAll();
+			var builder = WebApplication.CreateSlimBuilder();
+			builder.Logging.ClearProviders();
+			builder.WebHost.UseUrls("http://127.0.0.1:0");
+			builder.Services.ConfigureHttpJsonOptions(o => {
+				o.SerializerOptions.PropertyNamingPolicy = JsonIO.Options.PropertyNamingPolicy;
+				o.SerializerOptions.DefaultIgnoreCondition = JsonIO.Options.DefaultIgnoreCondition;
+				foreach(var converter in JsonIO.Options.Converters) o.SerializerOptions.Converters.Add(converter);
+			});
+			var app = builder.Build();
+			Security? security = null;
+			app.UseRouting();
+			app.Use(next => ctx => security!.Middleware(next)(ctx));
+			app.MapGroup("/api").MapBoard(manager);
+			await app.StartAsync();
+			var uri = new Uri(app.Urls.Single());
+			var pairing = new DevicePairing(home);
+			security = new Security(home, new Config { Port = uri.Port, PairingOrigin = "https://paired.example" }) {
+				Pairing = pairing, ClientAuth = t => t == "outside" ? t : null,
+			};
+			var client = new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(15) };
+			var self = new App(app, client, projectId, pairing, security);
+			manager.Events += ev => { lock(self.Events) self.Events.Add(JsonIO.Serialize(ev)); };
+			return self;
+		}
+
+		public async Task<HttpResponseMessage> Send(HttpMethod method, string path, string? json = null, string? bearer = null, string? host = null) {
+			using var request = new HttpRequestMessage(method, path);
+			if(json != null) request.Content = new StringContent(json, Encoding.UTF8, "application/json");
+			if(bearer != null) request.Headers.Authorization = new("Bearer", bearer);
+			if(host != null) request.Headers.Host = host;
+			return await client.SendAsync(request);
+		}
+
+		public Task<HttpResponseMessage> Get(string path, string? bearer) => Send(HttpMethod.Get, path, bearer: bearer);
+
+		public async ValueTask DisposeAsync() {
+			client.Dispose();
+			await app.StopAsync();
+			await app.DisposeAsync();
+			dir.Dispose();
+		}
+	}
+
+	static async Task<JsonNode> Body(HttpResponseMessage response) =>
+		JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+
+	static async Task<string> Create(App app, string title) {
+		using var response = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", $"{{\"title\":\"{title}\"}}", app.Operator);
+		Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+		return (await Body(response))["id"]!.GetValue<string>();
+	}
+
+	[Fact]
+	public async Task OnlyOperatorAndPairedCredentialsReachTheBoard() {
+		await using var app = await App.Start();
+		using(var anonymous = await app.Get(app.BoardPath, null)) Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+		using(var outside = await app.Get(app.BoardPath, "outside")) Assert.Equal(HttpStatusCode.Forbidden, outside.StatusCode);
+		using(var outsideWrite = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", "{\"title\":\"x\"}", "outside"))
+			Assert.Equal(HttpStatusCode.Forbidden, outsideWrite.StatusCode);
+
+		using(var paired = await app.Send(HttpMethod.Get, app.BoardPath, bearer: app.PairedToken, host: "paired.example")) {
+			Assert.Equal(HttpStatusCode.OK, paired.StatusCode);
+			Assert.True(paired.Headers.CacheControl?.NoStore);
+		}
+		using(var pairedWrite = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", "{\"title\":\"from phone\"}", app.PairedToken, "paired.example"))
+			Assert.Equal(HttpStatusCode.Created, pairedWrite.StatusCode);
+
+		using(var op = await app.Get(app.BoardPath, app.Operator)) Assert.Equal(HttpStatusCode.OK, op.StatusCode);
+		using(var unpairedHost = await app.Send(HttpMethod.Get, app.BoardPath, bearer: app.PairedToken))
+			Assert.Equal(HttpStatusCode.Unauthorized, unpairedHost.StatusCode);
+	}
+
+	[Fact]
+	public async Task CreateThenReadSummariesAndCardDetail() {
+		await using var app = await App.Start();
+		using var created = await app.Send(HttpMethod.Post, app.BoardPath + "/cards",
+			"""{"title":"Add XFS","description":"why","spec":"how","acceptance":["mounts",{"text":"fsck","state":"met"}],"labels":["fs"],"priority":1}""", app.Operator);
+		Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+		Assert.NotNull(created.Headers.Location);
+		var card = await Body(created);
+		var id = card["id"]!.GetValue<string>();
+		Assert.Equal("col-backlog", card["columnId"]!.GetValue<string>());
+		Assert.Equal(2, card["acceptance"]!.AsArray().Count);
+
+		using var list = await app.Get(app.BoardPath, app.Operator);
+		Assert.True(list.Headers.CacheControl?.NoStore);
+		var board = await Body(list);
+		Assert.Equal(1, board["version"]!.GetValue<int>());
+		Assert.Equal(5, board["columns"]!.AsArray().Count);
+		var summary = Assert.Single(board["cards"]!.AsArray())!.AsObject();
+		Assert.False(summary.ContainsKey("description"));
+		Assert.False(summary.ContainsKey("spec"));
+		Assert.False(summary.ContainsKey("evidence"));
+		Assert.Equal(2, summary["acceptance"]!["total"]!.GetValue<int>());
+		Assert.Equal(1, summary["acceptance"]!["met"]!.GetValue<int>());
+		Assert.Equal(0, summary["blockingDecisions"]!.GetValue<int>());
+		Assert.Empty(summary["dependencies"]!.AsArray());
+
+		using var detail = await app.Get(app.BoardPath + "/cards/" + id, app.Operator);
+		var full = await Body(detail);
+		Assert.Equal("why", full["description"]!.GetValue<string>());
+		Assert.Single(full["history"]!.AsArray());
+		Assert.Equal("card.create", full["history"]![0]!["action"]!.GetValue<string>());
+
+		using var missing = await app.Get(app.BoardPath + "/cards/c-missing", app.Operator);
+		Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+		using var missingProject = await app.Get("/api/projects/no-such-project/board", app.Operator);
+		Assert.Equal(HttpStatusCode.NotFound, missingProject.StatusCode);
+	}
+
+	[Fact]
+	public async Task StaleVersionsConflictAndBadReferencesAreUnprocessable() {
+		await using var app = await App.Start();
+		var id = await Create(app, "one");
+		var cardPath = app.BoardPath + "/cards/" + id;
+
+		using(var stale = await app.Send(HttpMethod.Patch, cardPath, """{"title":"lost","expectedVersion":0}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+			var body = await Body(stale);
+			Assert.Equal("board-version", body["error"]!.GetValue<string>());
+			Assert.Equal(1, body["version"]!.GetValue<int>());
+		}
+		using(var unchanged = await app.Get(cardPath, app.Operator))
+			Assert.Equal("one", (await Body(unchanged))["title"]!.GetValue<string>());
+
+		using(var patched = await app.Send(HttpMethod.Patch, cardPath, """{"title":"seen","expectedVersion":1}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, patched.StatusCode);
+			Assert.Equal("seen", (await Body(patched))["title"]!.GetValue<string>());
+		}
+		DateTimeOffset updatedAt;
+		using(var current = await app.Get(cardPath, app.Operator))
+			updatedAt = (await Body(current))["updatedAt"]!.GetValue<DateTimeOffset>();
+		using(var second = await app.Send(HttpMethod.Patch, cardPath, $"{{\"title\":\"next\",\"expectedUpdatedAt\":\"{updatedAt:O}\"}}", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, second.StatusCode);
+		using(var staleCard = await app.Send(HttpMethod.Patch, cardPath, $"{{\"title\":\"overwrite\",\"expectedUpdatedAt\":\"{updatedAt:O}\"}}", app.Operator)) {
+			Assert.Equal(HttpStatusCode.Conflict, staleCard.StatusCode);
+			Assert.Equal(3, (await Body(staleCard))["version"]!.GetValue<int>());
+		}
+
+		using(var unknownCard = await app.Send(HttpMethod.Patch, app.BoardPath + "/cards/c-missing", """{"title":"x"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.NotFound, unknownCard.StatusCode);
+		using(var unknownColumn = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", """{"title":"x","columnId":"col-missing"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.UnprocessableEntity, unknownColumn.StatusCode);
+		using(var unknownParent = await app.Send(HttpMethod.Patch, cardPath, """{"parentId":"c-missing"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.UnprocessableEntity, unknownParent.StatusCode);
+		using(var malformed = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", "{", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+		using(var emptyTitle = await app.Send(HttpMethod.Post, app.BoardPath + "/cards", """{"title":"  "}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, emptyTitle.StatusCode);
+		using(var unknownDecision = await app.Send(HttpMethod.Post, cardPath + "/decisions/d-missing/answer", """{"text":"yes"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.UnprocessableEntity, unknownDecision.StatusCode);
+	}
+
+	[Fact]
+	public async Task MovesArchiveHistoryAndColumnsTravelOverHttp() {
+		await using var app = await App.Start();
+		var a = await Create(app, "a");
+		var b = await Create(app, "b");
+		using(var moved = await app.Send(HttpMethod.Post, app.BoardPath + "/cards/" + b + "/move", """{"columnId":"col-progress"}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, moved.StatusCode);
+			Assert.Equal("col-progress", (await Body(moved))["columnId"]!.GetValue<string>());
+		}
+		using(var board = await app.Get(app.BoardPath, app.Operator)) {
+			var cards = (await Body(board))["cards"]!.AsArray();
+			Assert.Equal([a, b], cards.Select(c => c!["id"]!.GetValue<string>()));
+		}
+
+		using(var archived = await app.Send(HttpMethod.Post, app.BoardPath + "/cards/" + b + "/archive", """{"archived":true}""", app.Operator))
+			Assert.True((await Body(archived))["archived"]!.GetValue<bool>());
+		using(var visible = await app.Get(app.BoardPath, app.Operator))
+			Assert.Single((await Body(visible))["cards"]!.AsArray());
+		using(var all = await app.Get(app.BoardPath + "?includeArchived=true", app.Operator))
+			Assert.Equal(2, (await Body(all))["cards"]!.AsArray().Count);
+
+		int seq;
+		using(var history = await app.Get(app.BoardPath + "/history?limit=1", app.Operator)) {
+			var page = await Body(history);
+			var entry = Assert.Single(page["entries"]!.AsArray())!;
+			Assert.True(page["hasOlder"]!.GetValue<bool>());
+			seq = entry["seq"]!.GetValue<int>();
+		}
+		using(var older = await app.Get(app.BoardPath + $"/history?limit=50&before={seq}", app.Operator))
+			Assert.False((await Body(older))["hasOlder"]!.GetValue<bool>());
+
+		string reviewId;
+		using(var column = await app.Send(HttpMethod.Post, app.BoardPath + "/columns", """{"title":"Review","position":0}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, column.StatusCode);
+			var board = await Body(column);
+			var columns = board["columns"]!.AsArray();
+			reviewId = columns[0]!["id"]!.GetValue<string>();
+			Assert.Equal("Review", columns[0]!["title"]!.GetValue<string>());
+			// A column mutation answers with the same summary board a read would.
+			var cards = board["cards"]!.AsArray();
+			Assert.Equal([a], cards.Select(c => c!["id"]!.GetValue<string>()));
+			Assert.False(cards[0]!.AsObject().ContainsKey("description"));
+		}
+		using(var renamed = await app.Send(HttpMethod.Patch, app.BoardPath + "/columns/" + reviewId, """{"title":"Code review"}""", app.Operator))
+			Assert.Equal("Code review", (await Body(renamed))["columns"]![0]!["title"]!.GetValue<string>());
+		using(var deleted = await app.Send(HttpMethod.Delete, app.BoardPath + "/columns/" + reviewId, bearer: app.Operator))
+			Assert.Equal(HttpStatusCode.OK, deleted.StatusCode);
+
+		using(var refused = await app.Send(HttpMethod.Delete, app.BoardPath + "/columns/col-backlog", bearer: app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+		using(var emptied = await app.Send(HttpMethod.Delete, app.BoardPath + "/columns/col-backlog", """{"targetColumnId":"col-pending"}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, emptied.StatusCode);
+			var board = await Body(emptied);
+			var card = board["cards"]!.AsArray().Single(c => c!["id"]!.GetValue<string>() == a)!;
+			Assert.Equal("col-pending", card["columnId"]!.GetValue<string>());
+		}
+
+		// An archive with no body means archived: true.
+		using(var noBody = await app.Send(HttpMethod.Post, app.BoardPath + "/cards/" + a + "/archive", null, app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, noBody.StatusCode);
+			Assert.True((await Body(noBody))["archived"]!.GetValue<bool>());
+		}
+	}
+
+	[Fact]
+	public async Task EvidenceWorkDecisionsAndClearingTravelOverHttp() {
+		await using var app = await App.Start();
+		var id = await Create(app, "tracked");
+		var cardPath = app.BoardPath + "/cards/" + id;
+
+		using(var evidence = await app.Send(HttpMethod.Post, cardPath + "/evidence",
+			"""{"kind":"commit","target":"abc1234","summary":"boots"}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, evidence.StatusCode);
+			var item = Assert.Single((await Body(evidence))["evidence"]!.AsArray())!;
+			Assert.Equal("commit", item["kind"]!.GetValue<string>());
+			Assert.Equal("Sera", item["by"]!.GetValue<string>());
+		}
+		using(var work = await app.Send(HttpMethod.Post, cardPath + "/work",
+			"""{"agentId":"agent-1","task":"build","note":"started"}""", app.Operator))
+			Assert.Equal("build", Assert.Single((await Body(work))["work"]!.AsArray())!["task"]!.GetValue<string>());
+
+		string decisionId;
+		using(var asked = await app.Send(HttpMethod.Post, cardPath + "/decisions",
+			"""{"question":"Ship it?","options":[{"label":"yes"},{"label":"no","description":"later"}],"recommendation":"yes","blocking":true}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, asked.StatusCode);
+			var decision = Assert.Single((await Body(asked))["decisions"]!.AsArray())!;
+			Assert.Equal("open", decision["state"]!.GetValue<string>());
+			Assert.Null(decision["answer"]);
+			decisionId = decision["id"]!.GetValue<string>();
+		}
+		using(var summary = await app.Get(app.BoardPath, app.Operator))
+			Assert.Equal(1, (await Body(summary))["cards"]![0]!["blockingDecisions"]!.GetValue<int>());
+		using(var answered = await app.Send(HttpMethod.Post, cardPath + $"/decisions/{decisionId}/answer", """{"choice":1,"text":"next week"}""", app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, answered.StatusCode);
+			var decision = Assert.Single((await Body(answered))["decisions"]!.AsArray())!;
+			Assert.Equal("answered", decision["state"]!.GetValue<string>());
+			Assert.Equal("no — next week", decision["answer"]!.GetValue<string>());
+		}
+		using(var twice = await app.Send(HttpMethod.Post, cardPath + $"/decisions/{decisionId}/answer", """{"text":"again"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.BadRequest, twice.StatusCode);
+
+		using(var cleared = await app.Send(HttpMethod.Patch, cardPath, """{"description":"why","priority":4}""", app.Operator))
+			Assert.Equal(4, (await Body(cleared))["priority"]!.GetValue<int>());
+		using(var clearedBack = await app.Send(HttpMethod.Patch, cardPath, """{"description":null,"priority":null}""", app.Operator)) {
+			var card = await Body(clearedBack);
+			Assert.Null(card["description"]);
+			Assert.Null(card["priority"]);
+		}
+
+		using(var history = await app.Get(app.BoardPath + "/history?card=" + id, app.Operator)) {
+			var actions = (await Body(history))["entries"]!.AsArray().Select(e => e!["action"]!.GetValue<string>()).ToList();
+			Assert.Equal(["card.update", "card.update", "decision.answer", "decision.ask", "work.attach", "evidence.add", "card.create"], actions);
+			Assert.All((await Body(history))["entries"]!.AsArray(), e => Assert.Equal(id, e!["cardId"]!.GetValue<string>()));
+		}
+		using(var filtered = await app.Get(app.BoardPath + "?column=col-done", app.Operator))
+			Assert.Empty((await Body(filtered))["cards"]!.AsArray());
+		using(var byLabel = await app.Get(app.BoardPath + "?label=missing", app.Operator))
+			Assert.Empty((await Body(byLabel))["cards"]!.AsArray());
+
+		// The card's column is a mutable card field, so a patch can carry it.
+		using(var byPatch = await app.Send(HttpMethod.Patch, cardPath, """{"columnId":"col-done"}""", app.Operator))
+			Assert.Equal("col-done", (await Body(byPatch))["columnId"]!.GetValue<string>());
+		using(var done = await app.Get(app.BoardPath + "?column=col-done", app.Operator))
+			Assert.Single((await Body(done))["cards"]!.AsArray());
+	}
+
+	[Fact]
+	public async Task AcceptedMutationsPublishOneBoardEventAndNoOpsPublishNone() {
+		await using var app = await App.Start();
+		var id = await Create(app, "a");
+		lock(app.Events) app.Events.Clear();
+
+		using(var same = await app.Send(HttpMethod.Patch, app.BoardPath + "/cards/" + id, """{"title":"a"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, same.StatusCode);
+		lock(app.Events) Assert.Empty(app.Events);
+
+		using(var changed = await app.Send(HttpMethod.Patch, app.BoardPath + "/cards/" + id, """{"title":"b"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, changed.StatusCode);
+		string eventJson;
+		lock(app.Events) eventJson = Assert.Single(app.Events);
+		var published = JsonNode.Parse(eventJson)!;
+		Assert.Equal("board", published["type"]!.GetValue<string>());
+		Assert.Equal(app.ProjectId, published["projectId"]!.GetValue<string>());
+		Assert.Equal(2, published["version"]!.GetValue<int>());
+	}
+}
