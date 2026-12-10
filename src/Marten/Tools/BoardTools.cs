@@ -252,8 +252,8 @@ sealed class BoardAccess(AgentManager manager) {
 	public CardText Card(string projectId, string cardId) {
 		var board = Translate(() => Store.Read(projectId, true));
 		var card = Translate(() => Store.Card(projectId, cardId)) ?? throw new ToolException($"No card {cardId} on this board.");
-		// Resolve the live title of any task the card names, so a reader sees the work by name; it is never stored.
-		card = Store.WithWorkTitles(card);
+		// Resolve the live title and status of the work the card names, so a reader sees it as it is; nothing is stored.
+		card = Store.WithLiveWork(card);
 		var history = Translate(() => Store.History(projectId, cardId, BoardScope.DetailHistory, null)).Entries;
 		return Map(card, Title(board.Columns, card.ColumnId), history);
 	}
@@ -372,7 +372,10 @@ sealed class BoardAccess(AgentManager manager) {
 		History = history?.Select(h => $"{BoardScope.When(h.Entry.At)} {h.Entry.Actor}: {h.Entry.Action} — {h.Entry.Summary}").ToList() ?? [],
 	};
 
-	/// <summary>One work item: what it is, a few words on it, who it belongs to and when it was attached.</summary>
+	/// <summary>
+	/// One work item: what it is, a few words on it, who it belongs to, how that agent is doing right now and when it was
+	/// attached.
+	/// </summary>
 	static string WorkLine(WorkItem work) {
 		string line;
 		if(work.Kind is { Length: > 0 } kind) {
@@ -385,8 +388,31 @@ sealed class BoardAccess(AgentManager manager) {
 		} else {
 			line = $"{work.AgentId}{(work.Task is { Length: > 0 } task ? $" task {task}" : "")}";
 		}
+		if(StatusText(work.AgentStatus) is { } status) line += $" [{status}]";
 		if(BoardScope.OneLine(work.Note) is { } note) line += $": {BoardScope.Clip(note, BoardScope.RowProgressChars)}";
 		return $"{line} ({BoardScope.When(work.At)})";
+	}
+
+	/// <summary>
+	/// A live agent's status in a few words, with the task it is on and, unless the word already says it, its status line.
+	/// Bounded like the rest of a work line: the task to a row title, the detail to a row's progress.
+	/// </summary>
+	static string? StatusText(AgentStatusView? status) {
+		if(status == null) return null;
+		var text = status.Status switch {
+			AgentStatus.Idle => "idle",
+			AgentStatus.Running => "working",
+			AgentStatus.Paused => "paused",
+			AgentStatus.Error => "error",
+			AgentStatus.WaitingForQuota => "waiting for quota",
+			AgentStatus.WaitingForSlot => "waiting for a slot",
+			AgentStatus.WaitingForNetwork => "waiting for network",
+			_ => "unknown",
+		};
+		if(status.Task is { Length: > 0 } task) text += $" — {BoardScope.Clip(BoardScope.OneLine(task) ?? task, BoardScope.RowTitleChars)}";
+		if(BoardScope.OneLine(status.Detail) is { } detail && !detail.Contains(text, StringComparison.OrdinalIgnoreCase))
+			text += $" ({BoardScope.Clip(detail, BoardScope.RowProgressChars)})";
+		return text;
 	}
 
 	static bool Met(string state) => string.Equals((state ?? "").Trim(), BoardStates.Met, StringComparison.OrdinalIgnoreCase);
@@ -406,7 +432,8 @@ internal sealed class BoardReadTool(Func<AgentManager> manager) : ITool {
 	public string Description =>
 		"Read this project's board: its columns and card summaries (id, column, title, priority, labels, acceptance progress, " +
 		"blocking decisions, dependencies), in column order and position. Give cardId for one card in full: description, spec, " +
-		"acceptance criteria, progress, evidence, decisions, associated work and recent history. The board is the project's " +
+		"acceptance criteria, progress, evidence, decisions, associated work and recent history; a work line shows the task it " +
+		"names and the live status of the agent it names. The board is the project's " +
 		"human-level statement of intent; cards are outcomes, not work orders. Lists 50 cards unless you raise limit (at most 200); " +
 		"narrow with column or label.";
 	public JsonObject Parameters => Schema.Object(

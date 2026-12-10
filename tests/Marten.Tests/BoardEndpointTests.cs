@@ -688,4 +688,62 @@ public class BoardEndpointTests {
 		var board = File.ReadAllText(Path.Combine(app.Manager.GetProject(app.ProjectId)!.Directory, "board", "board.json"));
 		Assert.DoesNotContain("taskTitle", board);
 	}
+
+	[Fact]
+	public async Task CardDetailResolvesAgentStatusAndLeavesTheStoredBoardAlone() {
+		await using var app = await App.Start(withOrchestrator: true);
+		app.Manager.SetPausedAll(true); // No agent runs a turn, so a status is only what the test puts there.
+		var orchestrator = app.Orchestrator!;
+		orchestrator.AddTask("Render the summaries", "test");
+		var finished = app.Manager.SpawnTask(orchestrator, "finished", false, null, null);
+		finished.UpdateTask(finished.AddTask("Already done", "test").Id, TaskState.Done, "done");
+		var closed = app.Manager.SpawnTask(orchestrator, "closed", false, null, null);
+		closed.SetClosed(true);
+		// A status line that is not just the status word, served as the detail.
+		orchestrator.SetCommandSlotWait("dotnet build");
+
+		var id = await Create(app, "agent status");
+		var cardPath = app.BoardPath + "/cards/" + id;
+		// Each attach answers with the card as served, so the newest item is the one just attached.
+		async Task<JsonObject> Attached(string agentId) {
+			using var response = await app.Send(HttpMethod.Post, cardPath + "/work", $"{{\"kind\":\"agent\",\"target\":\"{agentId}\"}}", app.Operator);
+			Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+			return (await Body(response))["work"]!.AsArray()[^1]!.AsObject();
+		}
+
+		// An agent on a task: its live status, its status line and the task it is on, on the route's own response.
+		var onTask = (await Attached(orchestrator.Info.Id))["agentStatus"]!.AsObject();
+		Assert.Equal("waiting_for_slot", onTask["status"]!.GetValue<string>());
+		Assert.Equal("Command slot: dotnet build", onTask["detail"]!.GetValue<string>());
+		Assert.Equal("Render the summaries", onTask["task"]!.GetValue<string>());
+		// An agent with nothing open has a status and no task; an unknown or closed one has no status at all.
+		var idle = (await Attached(finished.Info.Id))["agentStatus"]!.AsObject();
+		Assert.Equal("idle", idle["status"]!.GetValue<string>());
+		Assert.False(idle.ContainsKey("detail"));
+		Assert.False(idle.ContainsKey("task"));
+		Assert.False((await Attached("agent-gone")).ContainsKey("agentStatus"));
+		Assert.False((await Attached(closed.Info.Id)).ContainsKey("agentStatus"));
+
+		var boardFile = Path.Combine(app.Manager.GetProject(app.ProjectId)!.Directory, "board", "board.json");
+		var before = File.ReadAllText(boardFile);
+		var version = app.Manager.Boards!.Version(app.ProjectId);
+		using(var read = await app.Get(cardPath, app.Operator)) {
+			Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+			var work = (await Body(read))["work"]!.AsArray();
+			Assert.Equal(4, work.Count);
+			Assert.Equal("waiting_for_slot", work[0]!["agentStatus"]!["status"]!.GetValue<string>());
+			Assert.Equal("Render the summaries", work[0]!["agentStatus"]!["task"]!.GetValue<string>());
+			Assert.Equal("idle", work[1]!["agentStatus"]!["status"]!.GetValue<string>());
+			Assert.False(work[2]!.AsObject().ContainsKey("agentStatus"));
+			Assert.False(work[3]!.AsObject().ContainsKey("agentStatus"));
+		}
+		// Reading a card never writes one, and the status is never among the fields stored.
+		Assert.Equal(before, File.ReadAllText(boardFile));
+		Assert.Equal(version, app.Manager.Boards!.Version(app.ProjectId));
+		Assert.All(app.Manager.Boards!.Card(app.ProjectId, id)!.Work, item => Assert.Null(item.AgentStatus));
+
+		using(var patched = await app.Send(HttpMethod.Patch, cardPath, """{"progress":"still going"}""", app.Operator))
+			Assert.Equal(HttpStatusCode.OK, patched.StatusCode);
+		Assert.DoesNotContain("agentStatus", File.ReadAllText(boardFile));
+	}
 }

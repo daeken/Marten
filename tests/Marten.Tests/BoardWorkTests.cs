@@ -200,6 +200,26 @@ public class BoardWorkTests : IAsyncLifetime {
 	}
 
 	[Fact]
+	public async Task WorkLinesShowTheLiveStatusOfTheAgentTheyName() {
+		var cardId = CardId((await Call(worker, "card_create", new { title = "Live status" })).Text);
+		var projectId = ProjectId(worker);
+		worker.AddTask("Build the renderer", alpha.Info.Id);
+		worker.SetCommandSlotWait("dotnet build");
+		Success(await Call(worker, "card_work", new { cardId, kind = "commit", target = "abc1234" }));
+		Success(await Call(worker, "card_work", new { cardId, kind = "agent", target = alpha.Info.Id }));
+
+		var detail = await Call(worker, "board_read", new { cardId });
+		Success(detail);
+		// The item is the worker's own work: its status, its status line and the task it is on, all bounded.
+		Assert.Contains($"commit abc1234 (by {worker.Info.Id}) [waiting for a slot — Build the renderer (Command slot: dotnet build)]", detail.Text);
+		// An agent with no task of its own shows its status and nothing else.
+		Assert.Contains($"agent {alpha.Info.Id} [idle]", detail.Text);
+		// Served, never stored.
+		Assert.All(Store.Card(projectId, cardId)!.Work, item => Assert.Null(item.AgentStatus));
+		worker.SetCommandSlotWait(null);
+	}
+
+	[Fact]
 	public async Task HandAddedEvidenceIsNeverMarkedAutomatic() {
 		var projectId = ProjectId(worker);
 		var cardId = CardId((await Call(worker, "card_create", new { title = "Hand added" })).Text);
