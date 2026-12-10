@@ -20,6 +20,15 @@ function boardSelection(id: string | null): { projectId: string; cardId: string 
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 
+/** One conversation counter per card; project ids hold no colon, so the key is unambiguous. */
+export const cardThreadKey = (projectId: string, cardId: string) => `${projectId}:${cardId}`;
+
+/** Keep the newest message seq per card, so a repeated or late event never moves the pane backwards. */
+export function trackCardMessageSeq(seqs: Record<string, number>, e: { projectId: string; cardId: string; seq: number }) {
+  const key = cardThreadKey(e.projectId, e.cardId);
+  return (seqs[key] ?? 0) >= e.seq ? seqs : { ...seqs, [key]: e.seq };
+}
+
 /** "Name (id)" labels from the runtime, shown as just the name. */
 const shortFrom = (from?: string) => (from ?? '').replace(/ \([^)]*\)$/, '');
 const time = (iso: string) => new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
@@ -63,6 +72,8 @@ export function App() {
   const [pendingTick, setPendingTick] = useState(0);
   /** Newest board version seen per project, so an open board refreshes only forwards. */
   const [boardVersions, setBoardVersions] = useState<Record<string, number>>({});
+  /** Newest conversation seq seen per card, so an open card pane catches up when its thread moves. */
+  const [cardMessageSeqs, setCardMessageSeqs] = useState<Record<string, number>>({});
   const [drafts] = useState(() => new ComposerDrafts());
   /** Changes whenever a backend connects or disconnects, so the model list refetches. */
   const connected = status ? [status.auth.connected, ...status.backends.map(b => b.connected)].map(Number).join('') : '';
@@ -164,6 +175,9 @@ export function App() {
         case 'board':
           setBoardVersions(v => (v[e.projectId] ?? 0) >= e.version ? v : { ...v, [e.projectId]: e.version });
           break;
+        case 'card-message':
+          setCardMessageSeqs(v => trackCardMessageSeq(v, e));
+          break;
       }
     };
     return api.events(onEvent, () => {
@@ -201,7 +215,7 @@ export function App() {
     main = !boardProject
       ? <div className="empty">No such project.</div>
       : <BoardPage key={boardProject.id} api={api} project={boardProject} cardId={boardSel.cardId}
-          version={boardVersions[boardProject.id] ?? 0} agents={status.agents}
+          version={boardVersions[boardProject.id] ?? 0} agents={status.agents} messageSeqs={cardMessageSeqs}
           onOpenCard={id => setSelected(`card:${boardProject.id}:${id}`)}
           onBack={() => setSelected(`board:${boardProject.id}`)} />;
   }
@@ -230,8 +244,9 @@ export function App() {
 }
 
 /** Board and card detail side by side on desktop; the stylesheet shows one at a time on a phone. */
-function BoardPage({ api, project, cardId, version, agents, onOpenCard, onBack }: {
+export function BoardPage({ api, project, cardId, version, agents, messageSeqs = {}, onOpenCard, onBack }: {
   api: Api; project: Project; cardId: string | null; version: number; agents: AgentSummary[];
+  messageSeqs?: Record<string, number>;
   onOpenCard: (cardId: string) => void; onBack: () => void;
 }) {
   // Card mutations already broadcast a board event; this also refreshes when a server predates it.
@@ -240,6 +255,7 @@ function BoardPage({ api, project, cardId, version, agents, onOpenCard, onBack }
     <div className={`board-page ${cardId ? 'has-detail' : ''}`}>
       <Board api={api} project={project} version={version} refreshTick={tick} onOpenCard={onOpenCard} />
       {cardId && <CardDetail api={api} project={project} cardId={cardId} version={version} agents={agents}
+        messageSeq={messageSeqs[cardThreadKey(project.id, cardId)]}
         onBack={onBack} onOpenCard={onOpenCard} onChanged={() => setTick(t => t + 1)} />}
     </div>
   );

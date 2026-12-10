@@ -135,6 +135,27 @@ test('manages columns, including a delete that needs a target', async () => {
   }
 });
 
+test('reads and appends card messages on the conversation route', async () => {
+  const page = { messages: [{ seq: 1, at: '2026-12-10T10:00:00Z', role: 'sera', author: 'Sera', text: 'hi' }], lastSeq: 1 };
+  // No cursor means the newest page, which is what a card opens with.
+  await call(json(page), () => api.cardMessages('p-1', 'c-1'), ({ path, options }, result) => {
+    assert.equal(path, '/api/projects/p-1/board/cards/c-1/messages');
+    assert.equal(options.method, 'GET');
+    assert.equal(options.cache, 'no-store');
+    assert.equal(result.lastSeq, 1);
+  });
+  await call(json(page), () => api.cardMessages('p-1', 'c-1', { after: 42, limit: 200 }), ({ path }) => {
+    const query = new URLSearchParams(path.split('?')[1]);
+    assert.equal(query.get('after'), '42');
+    assert.equal(query.get('limit'), '200');
+  });
+  await call(json({ seq: 3 }), () => api.postCardMessage('p-1', 'c-1', 'Look at #4'), ({ path, options }) => {
+    assert.equal(path, '/api/projects/p-1/board/cards/c-1/messages');
+    assert.equal(options.method, 'POST');
+    assert.deepEqual(body({ options }), { text: 'Look at #4' });
+  });
+});
+
 test('surfaces a 409 as a typed conflict with the server problem', async () => {
   await call(json({ error: 'board-version', version: 9 }, 409), () => api.updateCard('p-1', 'c-1', { title: 'x' }), () => {}).then(
     () => assert.fail('expected a conflict'),

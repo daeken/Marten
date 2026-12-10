@@ -373,3 +373,24 @@ button.on { border-color: var(--accent); }
   .board-search { flex: 1 1 140px; order: 3; }
   .card-detail { border-left: none; padding: 12px 14px 48px; }
 }
+
+/* --- Card conversation --- */
+.card-thread .banner { margin: 6px 0; }
+.card-thread-older { align-self: flex-start; padding: 0; margin-bottom: 4px; }
+.card-msgs { display: flex; flex-direction: column; gap: 8px; max-height: min(46vh, 420px); overflow-y: auto; overscroll-behavior-y: contain; padding: 2px; margin: 6px 0; }
+.card-msg { display: flex; flex-direction: column; gap: 3px; border: 1px solid var(--border); border-left-width: 3px; border-radius: 9px; padding: 7px 10px; background: var(--bg); }
+.card-msg-sera { border-left-color: var(--accent); }
+.card-msg-agent { border-left-color: var(--ok); }
+.card-msg-meta { display: flex; align-items: baseline; gap: 8px; }
+.card-msg-author { min-width: 0; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.card-msg-meta span:last-child { flex: none; white-space: nowrap; }
+.card-msg-text { font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.card-thread-composer { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.card-thread-composer textarea { margin-top: 0; }
+.card-thread-composer .row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.card-msg-count { margin-right: auto; font-size: 11.5px; color: var(--muted); }
+.card-msg-count.over { color: var(--bad); }
+
+@media (max-width: 700px) {
+  .card-msgs { max-height: min(52vh, 360px); }
+}
