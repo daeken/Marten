@@ -143,6 +143,13 @@ var tools = new ToolRegistry()
 	.AddSource(scriptTools)
 	.AddSource(mcp);
 if(artifacts.Enabled) tools.Add(new PublishArtifactTool(getManager));
+// A strict backend fails the whole turn when one tool's schema is not strict, so a bad schema is a startup error
+// rather than a model failure nobody can diagnose. Dynamic tools (MCP, scripts) are not strict, so they are exempt.
+{
+	var broken = tools.All.Where(t => t.Strict).SelectMany(t => Schema.StrictErrors(t.Parameters).Select(e => $"{t.Name}{e}")).ToList();
+	if(broken.Count > 0)
+		throw new InvalidOperationException($"These tool schemas are not strict and would fail every model call: {string.Join("; ", broken)}");
+}
 var manager = managerRef = new AgentManager(home, config, backend, tools) { Launcher = new ProcessLauncher(), Mcp = mcp, Restart = restart, ArtifactStore = artifacts, Boards = boards };
 var hub = new EventHub();
 manager.Events += hub.Broadcast;
