@@ -53,4 +53,25 @@ public class StrictSchemaTests {
 		Assert.Empty(Schema.StrictErrors(schema));
 		Assert.Equal("object", schema["items"]!["type"]!.GetValue<string>());
 	}
+
+	/// <summary>An agent-written tool is strict too, so a script cannot take every model call down with it.</summary>
+	[Fact]
+	public void AScriptToolIsStrictWhateverItsParameters() {
+		var tool = ScriptTool.Parse("count_things", """
+			<#
+			.SYNOPSIS
+			Count things.
+			.PARAMETER where
+			Where to count.
+			.PARAMETER limit
+			How many at most.
+			.PARAMETER tags
+			Tags to keep.
+			#>
+			param([Parameter(Mandatory)] [string] $where, [int] $limit, [string[]] $tags, [switch] $dryRun)
+			$where
+			""", "/tmp/count_things.ps1", "global");
+		Assert.True(((ITool) tool).Strict, "a script tool is strict unless it says otherwise");
+		Assert.Empty(Schema.StrictErrors(tool.Parameters));
+	}
 }
