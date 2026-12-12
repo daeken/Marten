@@ -114,21 +114,21 @@ static class BoardScope {
 		};
 	}
 
-	/// <summary>A schema for an optional acceptance list that also takes a per-criterion state.</summary>
+	/// <summary>
+	/// A schema for an optional acceptance list that also takes a per-criterion state. Strict schemas reject
+	/// <c>oneOf</c>, so the item is one object shape and a bare string is still accepted by the parser: an agent
+	/// always sends both fields, and a hand-written call may send just the text.
 	internal static JsonObject AcceptanceList(string description) => new() {
 		["type"] = new JsonArray("array", "null"),
 		["items"] = new JsonObject {
-			["oneOf"] = new JsonArray(
-				Schema.Str("A criterion that can be checked."),
-				new JsonObject {
-					["type"] = "object", ["description"] = "A criterion with its state.",
-					["properties"] = new JsonObject {
-						["text"] = Schema.Str("The criterion."),
-						["state"] = Schema.Str("\"met\" or \"pending\"."),
-					},
-					["required"] = new JsonArray("text"),
-				}
-			),
+			["type"] = "object",
+			["description"] = "One criterion and its state.",
+			["properties"] = new JsonObject {
+				["text"] = Schema.Str("The criterion, one per item."),
+				["state"] = Schema.Enum("\"pending\" for a new criterion; \"met\" only when something checkable backs it.", "pending", "met"),
+			},
+			["required"] = new JsonArray("text", "state"),
+			["additionalProperties"] = false,
 		},
 		["description"] = description,
 	};

@@ -242,7 +242,11 @@ public sealed class ResponsesBackend(ChatGptAuth auth, HttpClient http) : IModel
 					if(code != null && ContextCodes.Contains(code)) throw new ContextFullException();
 					if(code != null && QuotaCodes.Contains(code)) throw new RateLimitedException($"ChatGPT usage limit reached ({code}).");
 					if(IsRefusal(code)) throw new ModelRefusedException($"OpenAI blocked the request ({code}).", StringValue(error?["message"]), code);
-					throw new TransientModelException($"The model response {(ev["type"]!.GetValue<string>() == "response.incomplete" ? "was incomplete" : "failed")}{(code != null ? $" ({code})" : "")}.");
+					// The provider's own sentence names the offending parameter; it is the one thing that makes such a
+					// failure diagnosable. Clipped and flattened so a transcript stays readable and a body cannot flood it.
+					var detail = StringValue(error?["message"])?.ReplaceLineEndings(" ").Trim();
+					if(detail is { Length: > 400 }) detail = detail[..400];
+					throw new TransientModelException($"The model response {(ev["type"]!.GetValue<string>() == "response.incomplete" ? "was incomplete" : "failed")}{(code != null ? $" ({code})" : "")}{(detail is { Length: > 0 } ? $": {detail}" : "")}");
 			}
 			return null;
 		}

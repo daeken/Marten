@@ -140,6 +140,45 @@ public static class Schema {
 		["type"] = nullable ? new JsonArray(type, "null") : type, ["description"] = description,
 	};
 
+	/// <summary>
+	/// The keywords a strict backend rejects outright: a strict schema is a closed object, so a union or a reference has
+	/// nowhere to go. The provider answers one bad tool by failing the whole turn with invalid_function_parameters, so a
+	/// schema is checked before it is ever sent.
+	/// </summary>
+	static readonly string[] StrictForbidden = ["oneOf", "anyOf", "allOf", "not", "$ref", "$defs", "definitions", "patternProperties", "dependencies"];
+
+	/// <summary>Every way <paramref name="schema"/> is not a strict schema, as readable paths; empty when it is one.</summary>
+	public static IReadOnlyList<string> StrictErrors(JsonObject schema) {
+		var errors = new List<string>();
+		Walk(schema, "", errors);
+		return errors;
+	}
+
+	static void Walk(JsonNode? node, string path, List<string> errors) {
+		if(node is JsonArray array) {
+			for(var i = 0; i < array.Count; i++) Walk(array[i], $"{path}/{i}", errors);
+			return;
+		}
+		if(node is not JsonObject obj) return;
+		foreach(var forbidden in StrictForbidden)
+			if(obj.ContainsKey(forbidden)) errors.Add($"{path}/{forbidden}: {forbidden} is not supported by a strict schema");
+		var type = obj["type"];
+		var isObject = type is JsonValue value && value.TryGetValue<string>(out var name) ? name == "object"
+			: type is JsonArray types && types.Any(t => t is JsonValue v && v.TryGetValue<string>(out var n) && n == "object");
+		if(isObject) {
+			if(obj["additionalProperties"] is not JsonValue closed || !closed.TryGetValue<bool>(out var isClosed) || isClosed)
+				errors.Add($"{path}: an object needs additionalProperties: false");
+			var properties = obj["properties"] as JsonObject;
+			var required = obj["required"] as JsonArray;
+			var named = required?.Select(r => r is JsonValue rv && rv.TryGetValue<string>(out var s) ? s : null).Where(s => s != null).ToHashSet() ?? [];
+			foreach(var property in properties ?? []) {
+				if(!named.Contains(property.Key)) errors.Add($"{path}/properties/{property.Key}: every property must be listed in required");
+				Walk(property.Value, $"{path}/properties/{property.Key}", errors);
+			}
+		}
+		if(obj["items"] is { } items) Walk(items, $"{path}/items", errors);
+	}
+
 	public static string? OptString(this JsonObject args, string name) =>
 		args[name] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 	public static string ReqString(this JsonObject args, string name) =>
